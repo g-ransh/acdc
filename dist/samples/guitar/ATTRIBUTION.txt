@@ -1,0 +1,4 @@
+Electric guitar open-string samples (E2.mp3, A2.mp3, D3.mp3, G3.mp3, B3.mp3, E4.mp3)
+Source: Musyng Kite Soundfont (electric_guitar_clean-mp3) via gleitz/midi-js-soundfonts
+URL: https://github.com/gleitz/midi-js-soundfonts/tree/gh-pages/MusyngKite/electric_guitar_clean-mp3
+License: Creative Commons Attribution-ShareAlike 3.0 (CC BY-SA 3.0)
