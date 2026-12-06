@@ -1,0 +1,758 @@
+import bpy, bmesh, math, random, sys, os
+from mathutils import Vector, Matrix
+
+OUT = sys.argv[sys.argv.index('--')+1] if '--' in sys.argv else '/home/claude/out'
+os.makedirs(OUT, exist_ok=True)
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+scene.render.fps = 24
+bpy.context.preferences.edit.keyframe_new_interpolation_type = 'LINEAR'
+
+# three.js (x, y up, z fwd) -> Blender (x, -z, y)
+SW = Matrix(((1,0,0,0),(0,0,-1,0),(0,1,0,0),(0,0,0,1)))
+SWi = SW.inverted()
+BODY_H = 11.2
+L1, L2 = 8.0, 9.5
+HIPR, HIPY, RESTR, TUCKR = 7.4, -2.4, 17.5, 9.5
+PI = math.pi
+
+def T(x, y, z): return Matrix.Translation((x, y, z))
+def RY(a): return Matrix.Rotation(a, 4, 'Y')
+def RX(a): return Matrix.Rotation(a, 4, 'X')
+def RZ(a): return Matrix.Rotation(a, 4, 'Z')
+def L(x, y, z, yaw=0.0): return T(x, y+BODY_H, z) @ RY(yaw)
+def lerp(a, b, t): return a+(b-a)*t
+def clamp(v, a, b): return max(a, min(b, v))
+def smooth(t):
+    t = clamp(t, 0, 1); return t*t*(3-2*t)
+def align_Y(head, d):
+    d = Vector(d).normalized()
+    return T(*head) @ Vector((0, 1, 0)).rotation_difference(d).to_matrix().to_4x4()
+
+# ---------------------------------------------------------------- materials
+MATS = {}
+MATLIST = []
+def mat(name, color, rough=0.85, metal=0.0, emit=None, estr=0.0, alpha=1.0, vcol=False):
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    nt = m.node_tree
+    bsdf = nt.nodes.get('Principled BSDF')
+    r, g, b = ((color >> 16) & 255)/255, ((color >> 8) & 255)/255, (color & 255)/255
+    def lin(c): return c/12.92 if c <= 0.04045 else ((c+0.055)/1.055)**2.4
+    bsdf.inputs['Base Color'].default_value = (lin(r), lin(g), lin(b), 1)
+    bsdf.inputs['Roughness'].default_value = rough
+    bsdf.inputs['Metallic'].default_value = metal
+    if emit is not None:
+        er, eg, eb = ((emit >> 16) & 255)/255, ((emit >> 8) & 255)/255, (emit & 255)/255
+        bsdf.inputs['Emission Color'].default_value = (lin(er), lin(eg), lin(eb), 1)
+        bsdf.inputs['Emission Strength'].default_value = estr
+    if alpha < 1:
+        bsdf.inputs['Alpha'].default_value = alpha
+        try: m.surface_render_method = 'BLENDED'
+        except Exception: pass
+    if vcol:
+        vc = nt.nodes.new('ShaderNodeVertexColor'); vc.layer_name = 'Col'
+        nt.links.new(vc.outputs['Color'], bsdf.inputs['Base Color'])
+        m.use_backface_culling = False
+    MATS[name] = len(MATLIST); MATLIST.append(m)
+    return m
+
+mat('stone', 0x9b958a); mat('stone_light', 0xc9c3b6); mat('stone_dark', 0x6f6a62)
+mat('trim', 0x8d877a, 0.7, 0.2)
+mat('bronze', 0x6d4a3a, 0.6, 0.3); mat('bronze_dark', 0x40281f, 0.7, 0.2)
+mat('green', 0x3e9a55, 0.6, 0.1, 0x0e3a1c, 0.4)
+mat('roof', 0xb8472f); mat('coral', 0xdc5f3c, 0.7, 0, 0x4a160c, 0.3)
+mat('glow', 0xefe6d0, 0.5, 0, 0xefe6d0, 3.0)
+mat('ember', 0xff8a3d, 0.5, 0, 0xff8a3d, 6.0)
+mat('flame', 0xff9a3c, 0.5, 0, 0xff9a3c, 8.0, alpha=0.8)
+mat('leaf1', 0x3f8f4a); mat('leaf2', 0x2f7a3f); mat('leaf3', 0x62ad56)
+mat('bark', 0x6b4a34)
+mat('flag_green', 0x3e9a55); mat('flag_coral', 0xdc5f3c); mat('flag_stone', 0xa8a398)
+mat('membrane_fore', 0xffffff, 0.6, 0, 0x0a4a22, 0.5, vcol=True)
+mat('membrane_aft', 0xffffff, 0.6, 0, 0x3a1209, 0.5, vcol=True)
+M_ = MATS
+
+# ---------------------------------------------------------------- mesher
+class Mesher:
+    def __init__(self, name, bone):
+        self.name, self.bone = name, bone
+        self.bm = bmesh.new()
+
+    def lathe(self, M, prof, seg, mat, smooth_=True, caps=True, closed=False):
+        MM = SW @ M; bm = self.bm; mi = M_[mat]
+        rings = []
+        for (r, y) in prof:
+            if r < 1e-6:
+                v = bm.verts.new(MM @ Vector((0, y, 0))); rings.append([v]*seg)
+            else:
+                rings.append([bm.verts.new(MM @ Vector((r*math.sin(2*PI*j/seg), y, r*math.cos(2*PI*j/seg)))) for j in range(seg)])
+        n = len(prof)
+        for i in range(n if closed else n-1):
+            a, b = rings[i], rings[(i+1) % n]
+            for j in range(seg):
+                j2 = (j+1) % seg
+                u = []
+                for v in (a[j], a[j2], b[j2], b[j]):
+                    if v not in u: u.append(v)
+                if len(u) >= 3:
+                    try:
+                        f = bm.faces.new(u); f.material_index = mi; f.smooth = smooth_
+                    except ValueError: pass
+        if caps and not closed:
+            for end, rev in ((0, True), (n-1, False)):
+                r, y = prof[end]
+                if r > 1e-6:
+                    vs = [bm.verts.new(MM @ Vector((r*math.sin(2*PI*j/seg), y, r*math.cos(2*PI*j/seg)))) for j in range(seg)]
+                    if rev: vs.reverse()
+                    try:
+                        f = bm.faces.new(vs); f.material_index = mi; f.smooth = False
+                    except ValueError: pass
+
+    def cyl(self, M, rb, rt, h, mat, seg=20):
+        self.lathe(M, [(rb, 0), (rt, h)], seg, mat)
+
+    def cone(self, M, r, h, mat, seg=16):
+        self.lathe(M, [(r, 0), (0, h)], seg, mat)
+
+    def sph(self, M, r, mat, sy=1.0, seg=16, rings=10):
+        prof = [(r*math.sin(PI*i/rings), -r*sy*math.cos(PI*i/rings)) for i in range(rings+1)]
+        self.lathe(M, prof, seg, mat, caps=False)
+
+    def dome(self, M, r, sy, mat, seg=28, rings=10):
+        prof = [(r*math.cos(PI/2*i/rings), r*sy*math.sin(PI/2*i/rings)) for i in range(rings+1)]
+        prof[-1] = (0, prof[-1][1])
+        self.lathe(M, prof, seg, mat, caps=False)
+
+    def torus(self, M, R, rho, mat, seg=32, rseg=8):
+        prof = [(R+rho*math.cos(2*PI*i/rseg), rho*math.sin(2*PI*i/rseg)) for i in range(rseg)]
+        self.lathe(M, prof, seg, mat, closed=True)
+
+    def box(self, M, w, h, d, mat):
+        bm = self.bm; n = len(bm.faces)
+        bmesh.ops.create_cube(bm, size=1.0, matrix=SW @ M @ Matrix.Diagonal((w, h, d, 1)))
+        bm.faces.ensure_lookup_table()
+        for f in bm.faces[n:]: f.material_index = M_[mat]; f.smooth = False
+
+    def plane(self, M, w, h, mat):
+        MM = SW @ M; bm = self.bm
+        vs = [bm.verts.new(MM @ Vector(p)) for p in ((-w/2, -h/2, 0), (w/2, -h/2, 0), (w/2, h/2, 0), (-w/2, h/2, 0))]
+        f = bm.faces.new(vs); f.material_index = M_[mat]; f.smooth = False
+
+    def prism(self, M, w, h, l, mat):
+        MM = SW @ M; bm = self.bm; mi = M_[mat]
+        P = [(-w/2, 0, -l/2), (w/2, 0, -l/2), (0, h, -l/2), (-w/2, 0, l/2), (w/2, 0, l/2), (0, h, l/2)]
+        A, B, C, A2, B2, C2 = [bm.verts.new(MM @ Vector(p)) for p in P]
+        for vs in ([A2, B2, C2], [C, B, A], [A, B, B2, A2], [A, A2, C2, C], [B, C, C2, B2]):
+            f = bm.faces.new(vs); f.material_index = mi; f.smooth = False
+
+    def to_object(self, arm_obj, collection):
+        me = bpy.data.meshes.new(self.name); self.bm.to_mesh(me); self.bm.free()
+        for m in MATLIST: me.materials.append(m)
+        ob = bpy.data.objects.new(self.name, me); collection.objects.link(ob)
+        ob.parent = arm_obj
+        md = ob.modifiers.new('Armature', 'ARMATURE'); md.object = arm_obj
+        vg = ob.vertex_groups.new(name=self.bone)
+        vg.add([v.index for v in me.vertices], 1.0, 'REPLACE')
+        return ob
+
+# ---------------------------------------------------------------- rig data (three.js global coords)
+def leg_names():
+    out = []
+    for s in (1, -1):
+        for j, phi in enumerate((35, 90, 145)):
+            out.append((s, j, phi*PI/180, 'leg_%s_%s' % ('FMR'[j], 'L' if s > 0 else 'R')))
+    return out
+LEGS = leg_names()
+
+def solve_ik(hip, target, pole):
+    d = target-hip; dist = d.length; d = d/dist
+    dist = clamp(dist, abs(L1-L2)+0.3, L1+L2-0.05)
+    a = (L1*L1-L2*L2+dist*dist)/(2*dist); h = math.sqrt(max(L1*L1-a*a, 0))
+    p = pole-d*pole.dot(d); p.normalize()
+    return hip+d*a+p*h
+
+LEGDATA = {}
+for (s, j, phi, nm) in LEGS:
+    hip = Vector((s*HIPR*math.sin(phi), BODY_H+HIPY, HIPR*math.cos(phi)))
+    foot = Vector((s*RESTR*math.sin(phi), 0.0, RESTR*math.cos(phi)))
+    pole = Vector((s*math.sin(phi), 1.25, 0.8*math.cos(phi))).normalized()
+    knee = solve_ik(hip, foot, pole)
+    LEGDATA[nm] = dict(s=s, j=j, phi=phi, hip=hip, foot=foot, pole=pole, knee=knee,
+                       tuck=Vector((s*TUCKR*math.sin(phi), BODY_H-9.4, TUCKR*math.cos(phi))))
+
+WL1, WL2 = 7.0, 7.5
+FL = [13.0, 12.0, 10.5, 8.5]
+def wing_defs():
+    out = []
+    for s in (1, -1):
+        for k in (0, 1):
+            nm = 'wing_%s_%s' % ('F' if k == 0 else 'A', 'L' if s > 0 else 'R')
+            root = Vector((s*(5.2 if k else 5.4), (6.2 if k else 7.1)+BODY_H, -2.8 if k else 1.6))
+            out.append(dict(s=s, k=k, name=nm, root=root))
+    return out
+WINGS = wing_defs()
+FOLD = dict(sy=lambda k: 1.55 if k else 1.42, ey=-2.9, wy=2.8)
+
+def wing_angles(k, wd, ph, lift):
+    p = ph+k*0.7; flap = math.sin(p); vel = math.cos(p)
+    a = {}
+    a['arm'] = (lerp(1.55 if k else 1.42, 0.5 if k else -0.12, wd), lerp(0.1, (0.02 if k else 0.22)+0.78*flap*lift, wd))
+    a['forearm'] = (lerp(-2.9, 0.15, wd), (-0.5*vel*lift-0.08)*wd)
+    a['hand'] = (lerp(2.8, 0.02, wd), -0.3*math.cos(p-0.5)*lift*wd)
+    for i in range(4):
+        spread = 0.05+i*(0.34 if k else 0.4)
+        a['f%d' % i] = (lerp(0.03*i, spread, wd), -0.12*(i+1)*math.cos(p-0.8)*lift*wd)
+    return a
+def rotYZ(ey, ez): return RY(ey) @ RZ(ez)
+
+def wing_frames(w, ang):
+    s = w['s']
+    Fr = T(*w['root']) @ Matrix.Diagonal((s, 1, 1, 1))
+    F = {}
+    F['arm'] = Fr @ rotYZ(*ang['arm'])
+    F['forearm'] = F['arm'] @ T(WL1, 0, 0) @ rotYZ(*ang['forearm'])
+    F['hand'] = F['forearm'] @ T(WL2, 0, 0) @ rotYZ(*ang['hand'])
+    for i in range(4): F['f%d' % i] = F['hand'] @ rotYZ(*ang['f%d' % i])
+    return F
+
+REST_ANG = {}
+for w in WINGS:
+    REST_ANG[w['name']] = wing_angles(w['k'], 1.0, 0.0, 0.0)
+    # rest is the spread pose with the flap at neutral (phase where flap=0 and vel contributes 0)
+for w in WINGS:
+    k = w['k']
+    a = {}
+    a['arm'] = (0.5 if k else -0.12, 0.02 if k else 0.22)
+    a['forearm'] = (0.15, -0.08)
+    a['hand'] = (0.02, 0.0)
+    for i in range(4): a['f%d' % i] = (0.05+i*(0.34 if k else 0.4), 0.0)
+    REST_ANG[w['name']] = a
+    w['Frest'] = wing_frames(w, a)
+
+TOWERS = []
+for i in range(4):
+    a = PI/4+i*PI/2
+    TOWERS.append(dict(i=i, a=a, x=math.sin(a)*8.1, z=math.cos(a)*8.1))
+FLAGLEN = 4.6/3
+JETS = []
+for j in range(4):
+    ja = j/4*2*PI+0.4
+    JETS.append(Vector((math.sin(ja)*3.4, BODY_H-4.4, math.cos(ja)*3.4)))
+
+# ---------------------------------------------------------------- armature
+arm_data = bpy.data.armatures.new('DuneStriderRig')
+arm_obj = bpy.data.objects.new('DuneStrider_Armature', arm_data)
+col = bpy.data.collections.new('DuneStrider'); scene.collection.children.link(col)
+col.objects.link(arm_obj)
+bpy.context.view_layer.objects.active = arm_obj
+arm_obj.select_set(True)
+bpy.ops.object.mode_set(mode='EDIT')
+EB = arm_data.edit_bones
+def bl(v): return SW @ Vector(v)
+def add_bone(name, head, tail, parent=None, deform=True):
+    b = EB.new(name); b.head = bl(head); b.tail = bl(tail)
+    if (b.tail-b.head).length < 1e-3: b.tail = b.head+Vector((0, 0, 0.1))
+    if parent: b.parent = EB[parent]
+    b.use_deform = deform
+    return b
+
+add_bone('root', (0, 0, 0), (0, 2, 0), None, False)
+add_bone('body', (0, BODY_H, 0), (0, BODY_H+4, 0), 'root')
+add_bone('core', (0, BODY_H-5.1, 0), (0, BODY_H-3.6, 0), 'body')
+for j, p in enumerate(JETS): add_bone('jet_%d' % j, p, p+Vector((0, -1.2, 0)), 'body')
+for t in TOWERS:
+    base = Vector((t['x'], BODY_H+14.3-BODY_H+0.0, t['z']))
+    base = Vector((t['x'], 14.3+0.0, t['z']))
+    prev = 'body'
+    for k in range(3):
+        h = base+Vector((0, 0, -FLAGLEN*k)); tl = base+Vector((0, 0, -FLAGLEN*(k+1)))
+        nm = 'flag_%d_%d' % (t['i'], k)
+        add_bone(nm, h, tl, prev); prev = nm
+for nm, d in LEGDATA.items():
+    add_bone(nm+'_thigh', d['hip'], d['knee'], 'body')
+    add_bone(nm+'_shin', d['knee'], d['foot'], nm+'_thigh')
+    add_bone(nm+'_ik', d['foot'], d['foot']+Vector((0, 1.2, 0)), 'root', False)
+    pp = d['hip']+d['pole']*14
+    add_bone(nm+'_pole', pp, pp+Vector((0, 1.0, 0)), 'body', False)
+for w in WINGS:
+    F = w['Frest']; nm = w['name']
+    org = lambda m: Vector(m.translation)
+    add_bone(nm+'_arm', org(F['arm']), org(F['forearm']), 'body')
+    add_bone(nm+'_forearm', org(F['forearm']), org(F['hand']), nm+'_arm')
+    add_bone(nm+'_hand', org(F['hand']), org(F['hand'] @ T(1.2, 0, 0)), nm+'_forearm')
+    for i in range(4):
+        add_bone(nm+'_f%d' % i, org(F['hand']), org(F['f%d' % i] @ T(FL[i], 0, 0)), nm+'_hand')
+bpy.ops.object.mode_set(mode='OBJECT')
+
+# rest matrices (armature space)
+REST = {b.name: b.matrix_local.copy() for b in arm_data.bones}
+PARENT = {b.name: (b.parent.name if b.parent else None) for b in arm_data.bones}
+
+# IK constraints with pole-angle scan so rest pose is preserved
+bpy.ops.object.mode_set(mode='POSE')
+for nm, d in LEGDATA.items():
+    shin = arm_obj.pose.bones[nm+'_shin']
+    c = shin.constraints.new('IK')
+    c.target = arm_obj; c.subtarget = nm+'_ik'
+    c.pole_target = arm_obj; c.pole_subtarget = nm+'_pole'
+    c.chain_count = 2; c.use_tail = True; c.use_stretch = False
+    best = None
+    for deg in range(-180, 181, 5):
+        c.pole_angle = deg*PI/180
+        bpy.context.view_layer.update()
+        ev = arm_obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        kn = ev.pose.bones[nm+'_shin'].head
+        err = (kn-bl(d['knee'])).length
+        if best is None or err < best[0]: best = (err, deg)
+    c.pole_angle = best[1]*PI/180
+    d['pole_angle'] = best[1]
+bpy.ops.object.mode_set(mode='OBJECT')
+print('IK pole angles:', {k: v['pole_angle'] for k, v in LEGDATA.items()})
+
+# ---------------------------------------------------------------- animation
+def body_D3(off, pitch, roll):
+    c = T(0, BODY_H, 0)
+    return T(*off) @ c @ RX(pitch) @ RZ(roll) @ c.inverted()
+
+def basis_for(name, P):
+    par = PARENT[name]
+    Rb = REST[name]
+    if par:
+        rest_local = REST[par].inverted() @ Rb
+        return rest_local.inverted() @ P[par].inverted() @ P[name]
+    return Rb.inverted() @ P[name]
+
+ARM_BONES = [b.name for b in arm_data.bones]
+for b in arm_obj.pose.bones: b.rotation_mode = 'QUATERNION'
+
+def key_pose(P, frame, bones):
+    for name in bones:
+        pb = arm_obj.pose.bones[name]
+        B = basis_for(name, P)
+        loc, rot, sc = B.decompose()
+        pb.location = loc; pb.rotation_quaternion = rot; pb.scale = sc
+        pb.keyframe_insert('location', frame=frame, group=name)
+        pb.keyframe_insert('rotation_quaternion', frame=frame, group=name)
+        pb.keyframe_insert('scale', frame=frame, group=name)
+
+KEYED = ['body', 'core'] + ['jet_%d' % j for j in range(4)] + \
+        ['flag_%d_%d' % (i, k) for i in range(4) for k in range(3)] + \
+        [n+'_ik' for n in LEGDATA] + [n+'_pole' for n in LEGDATA] + \
+        [w['name']+'_'+p for w in WINGS for p in ('arm', 'forearm', 'hand', 'f0', 'f1', 'f2', 'f3')]
+ORDER = ['root', 'body'] + [n for n in KEYED if n not in ('body',)]
+
+def compute_pose(st, t):
+    """st: dict wd, air, phase, gait(0..1 cycle or None), pitch, altT, bob, hover(bool), lift"""
+    wd, air, ph = st['wd'], st['air'], st['phase']
+    ae = smooth(air)
+    off = (0, st['bob']+ae*st['altT'], 0)
+    D3 = body_D3(off, st['pitch'], st['roll'])
+    Dbl = SW @ D3 @ SWi
+    P = {'root': REST['root'].copy()}
+    P['body'] = Dbl @ REST['body']
+    # rigid followers
+    rigid = ['core'] + ['jet_%d' % j for j in range(4)] + [n+'_pole' for n in LEGDATA]
+    for n in rigid: P[n] = Dbl @ REST[n]
+    # scales for core / jets handled by caller (post-basis)
+    # flags: chain of Y-rotations
+    for tw in TOWERS:
+        base = Vector((tw['x'], 14.3, tw['z']))
+        Fp = T(*base); Fr_ = T(*base)
+        for k in range(3):
+            ang = 0.25*math.sin(t*4-k*0.9+tw['i']*1.3)*(0.5+0.5*k)
+            Fp_new = Fp @ T(0, 0, -FLAGLEN*0) @ RY(ang) if k == 0 else Fp @ T(0, 0, -FLAGLEN) @ RY(ang)
+            nm = 'flag_%d_%d' % (tw['i'], k)
+            Frest = T(base.x, base.y, base.z-FLAGLEN*k)
+            P[nm] = SW @ D3 @ (Fp_new @ Frest.inverted() if False else Fp_new @ Frest.inverted() if False else (Fp_new @ Frest.inverted())) @ SWi @ REST[nm] if False else SW @ D3 @ (Fp_new @ Frest.inverted()) @ SWi @ REST[nm]
+            Fp = Fp_new
+    # wings
+    for w in WINGS:
+        ang = wing_angles(w['k'], smooth(wd), ph, st['lift'])
+        F = wing_frames(w, ang)
+        for part in ('arm', 'forearm', 'hand', 'f0', 'f1', 'f2', 'f3'):
+            delta = F[part] @ w['Frest'][part].inverted()
+            P[w['name']+'_'+part] = SW @ D3 @ delta @ SWi @ REST[w['name']+'_'+part]
+    # feet
+    for nm, d in LEGDATA.items():
+        rest = d['foot'].copy()
+        if st['gait'] is not None and air < 0.02:
+            gph = (st['gait'] + (0.5 if (d['j'] + (1 if d['s'] > 0 else 0)) % 2 else 0.0)) % 1.0
+            stride = 4.1
+            if gph < 0.5:   # stance: foot slides backward
+                u = gph/0.5; zoff = stride/2 - stride*u; lift = 0.0
+            else:           # swing
+                u = (gph-0.5)/0.5; e = smooth(u); zoff = -stride/2 + stride*e; lift = 2.8*math.sin(PI*u)
+            tgt = rest+Vector((0, lift, zoff))
+        else:
+            tgt = rest
+        tuck = (D3 @ Vector((d['tuck'].x, d['tuck'].y, d['tuck'].z))) if True else d['tuck']
+        tgt = tgt.lerp(tuck, ae)
+        delta_bl = SW.to_3x3() @ (tgt-d['foot'])
+        P[nm+'_ik'] = T(*delta_bl) @ REST[nm+'_ik']
+    return P
+
+def make_action(name, frames, state_fn, loop=True):
+    act = bpy.data.actions.new(name); act.use_fake_user = True
+    if not arm_obj.animation_data: arm_obj.animation_data_create()
+    arm_obj.animation_data.action = act
+    for i in range(frames):
+        t = i/24.0
+        st = state_fn(i, t)
+        P = compute_pose(st, t)
+        P_full = dict(P)
+        key_pose(P_full, i+1, [n for n in ORDER if n in P_full and n != 'root'])
+        # scale keys for core / jets (override scale channels)
+        ae = smooth(st['air'])
+        cs = 1+0.08*math.sin(t*3*PI)+ae*0.15
+        pb = arm_obj.pose.bones['core']; pb.scale = (cs, cs, cs); pb.keyframe_insert('scale', frame=i+1, group='core')
+        for j in range(4):
+            fl = ae*(0.8+0.35*math.sin(t*22+j*1.7)) if ae > 0.05 else 0.001
+            pb = arm_obj.pose.bones['jet_%d' % j]; pb.scale = (1, max(fl, 0.001), 1); pb.keyframe_insert('scale', frame=i+1, group='jet_%d' % j)
+    act.use_frame_range = True; act.frame_start = 1; act.frame_end = frames
+    try: act.use_cyclic = loop
+    except Exception: pass
+    return act
+
+def sim(mode, wd, air, speed, altT, frames):
+    """state machine copied from the web demo, stepped at 24fps"""
+    out = []
+    phase = 0.0; gait = 0.0; dt = 1/24
+    hover = mode == 'hover'; wantfly = mode != 'walk'
+    for i in range(frames):
+        if wantfly:
+            wd = min(1, wd+dt*1.1)
+            if wd > 0.7: air = min(1, air+dt*0.42)
+        else:
+            air = max(0, air-dt*0.5)
+            if air < 0.12: wd = max(0, wd-dt*1.0)
+        ae = smooth(air)
+        altT = altT+clamp((20 if hover else 28)-altT, -dt*8, dt*8)
+        if mode == 'walk': tgt = lerp(5.5, 2.5, ae)
+        elif mode == 'fly': tgt = lerp(2, 20, smooth((air-0.55)/0.45))
+        else: tgt = 0
+        speed = speed+clamp(tgt-speed, -dt*5, dt*5)
+        freq = (2.3 if hover else 1.6)*(1.5 if (wantfly and air < 0.95) else 1.0) if wd > 0.05 else 0
+        phase += dt*2*PI*freq
+        gait += dt*speed/10*(1-ae)
+        pitch = lerp(0, 0.14*clamp(speed/20, 0, 1), ae)
+        bob = (1-ae)*0.0 + ae*(0.45*math.sin(phase)*wd)
+        out.append(dict(wd=wd, air=air, phase=phase, gait=None, pitch=pitch, roll=0.0, altT=altT, bob=bob, lift=1.0 if wantfly else 0.6))
+    return out
+
+# Walk (loop, 1.5s)
+WALK_N = 36
+def walk_state(i, t):
+    g = i/WALK_N
+    return dict(wd=0.0, air=0.0, phase=0.0, gait=g, pitch=0.0, roll=0.025*math.sin(2*PI*g*2),
+                altT=28, bob=0.35*math.sin(2*PI*g*2), lift=0.6)
+make_action('Walk', WALK_N, walk_state)
+# Fly (loop, 15 frames = 0.625s = 1.6 Hz)
+FLY_N = 15
+def fly_state(i, t):
+    ph = 2*PI*i/FLY_N
+    return dict(wd=1.0, air=1.0, phase=ph, gait=None, pitch=0.14, roll=0.035*math.sin(ph), altT=28, bob=0.45*math.sin(ph), lift=1.0)
+make_action('Fly', FLY_N, fly_state)
+# Hover (loop, 12 frames = 2.0 Hz)
+HOV_N = 12
+def hov_state(i, t):
+    ph = 2*PI*i/HOV_N
+    return dict(wd=1.0, air=1.0, phase=ph, gait=None, pitch=0.0, roll=0.035*math.sin(ph), altT=20, bob=0.45*math.sin(ph), lift=1.0)
+make_action('Hover', HOV_N, hov_state)
+# Takeoff / Land (one shot)
+tk = sim('fly', 0.0, 0.0, 0.0, 28, 78)
+make_action('Takeoff', 78, lambda i, t: dict(tk[i], roll=0.0), loop=False)
+ld = sim('walk', 1.0, 1.0, 20.0, 28, 84)
+make_action('Land', 84, lambda i, t: dict(ld[i], roll=0.0), loop=False)
+
+# leave the armature in the rest pose with Walk assigned
+arm_obj.animation_data.action = bpy.data.actions['Walk']
+
+# ---------------------------------------------------------------- meshes
+rnd = random.Random(11)
+GREENS = ['leaf1', 'leaf2', 'leaf3']
+def bush(mm, M, s):
+    for _ in range(4):
+        r = (0.55+rnd.random()*0.3)*s
+        o = Vector(((rnd.random()-0.5)*1.1*s, rnd.random()*0.5*s, (rnd.random()-0.5)*1.1*s))
+        mm.sph(M @ T(*o), r, rnd.choice(GREENS), seg=8, rings=6)
+def tree(mm, M, s):
+    mm.cyl(M, 0.22*s, 0.3*s, 1.7*s, 'bark', seg=8)
+    for o, r in (((0, 2.0, 0), 1.2), ((0.7, 1.7, 0.3), 0.85), ((-0.6, 1.8, -0.4), 0.9)):
+        mm.sph(M @ T(o[0]*s, o[1]*s, o[2]*s), r*s, rnd.choice(GREENS), seg=9, rings=6)
+
+def wall_r(y0, y1, r0, r1, y): return r0+(r1-r0)*(y-y0)/(y1-y0)
+
+def build_body():
+    mm = Mesher('Citadel', 'body')
+    # hull
+    prof = [(8.6*math.sin(i/14*PI/2), -5.33*math.cos(i/14*PI/2)) for i in range(15)]
+    mm.lathe(L(0, 0, 0), prof, 40, 'bronze', caps=False)
+    for y, r in ((-0.9, 8.5), (-2.3, 7.78), (-3.7, 6.22)):
+        mm.torus(L(0, y, 0), r, 0.3, 'trim', seg=48)
+    for i in range(36):
+        a = i/36*2*PI
+        mm.sph(L(math.sin(a)*8.48, -0.55, math.cos(a)*8.48), 0.2, 'trim', seg=6, rings=4)
+    mm.torus(L(0, -4.6, 0), 2.3, 0.28, 'trim', seg=24)
+    # deck, tiers, cornices
+    mm.cyl(L(0, 0, 0), 9.8, 9.8, 0.9, 'stone_dark', 44)
+    for i in range(30):
+        a = i/30*2*PI
+        mm.box(L(math.sin(a)*9.55, 1.35, math.cos(a)*9.55, a), 1.15, 0.9, 0.55, 'stone_light')
+    mm.cyl(L(0, 0.9, 0), 7.8, 7.4, 4.2, 'stone', 36)
+    mm.cyl(L(0, 5.05, 0), 8.1, 8.1, 0.4, 'stone_light', 36)
+    mm.cyl(L(0, 5.3, 0), 5.95, 5.6, 3.6, 'stone', 32)
+    mm.cyl(L(0, 8.8, 0), 6.2, 6.2, 0.4, 'stone_light', 32)
+    mm.cyl(L(0, 9.2, 0), 4.2, 3.9, 3.2, 'stone', 28)
+    mm.cyl(L(0, 12.4, 0), 4.5, 4.5, 0.4, 'stone_light', 28)
+    mm.dome(L(0, 12.8, 0), 4.1, 1.1, 'green')
+    mm.torus(L(0, 12.9, 0), 4.1, 0.2, 'trim', seg=36)
+    mm.cone(L(0, 17.1, 0), 0.55, 3.2, 'stone_light', 12)           # stone finial (top ring removed)
+    mm.sph(L(0, 17.1, 0), 0.7, 'stone_light', seg=10, rings=6)
+    # window rows
+    def window_ring(count, y, w, h, y0, y1, r0, r1, half=True, skip=lambda a: False):
+        r = wall_r(y0, y1, r0, r1, y)+0.04
+        for i in range(count):
+            a = (i+(0.5 if half else 0))/count*2*PI
+            if skip(a): continue
+            mm.plane(L(math.sin(a)*r, y, math.cos(a)*r, a), w+0.18, h+0.18, 'bronze_dark')
+            mm.plane(L(math.sin(a)*(r+0.012), y, math.cos(a)*(r+0.012), a), w, h, 'glow')
+    nofront = lambda a: min(a, 2*PI-a) < 0.2
+    window_ring(18, 3.1, 0.55, 0.95, 0.9, 5.1, 7.8, 7.4, skip=nofront)
+    window_ring(24, 4.5, 0.4, 0.7, 0.9, 5.1, 7.8, 7.4, skip=nofront)
+    window_ring(14, 7.0, 0.55, 0.95, 5.3, 8.9, 5.95, 5.6)
+    window_ring(14, 8.2, 0.4, 0.7, 5.3, 8.9, 5.95, 5.6)
+    window_ring(10, 10.7, 0.55, 0.95, 9.2, 12.4, 4.2, 3.9)
+    window_ring(10, 11.7, 0.4, 0.7, 9.2, 12.4, 4.2, 3.9)
+    # gate with porch roof
+    G = L(0, 0.9, 7.55)
+    mm.box(G @ T(0, 1.4, 0), 2.6, 2.8, 1.0, 'bronze_dark')
+    mm.cyl(G @ T(0, 2.8, -0.5) @ RX(PI/2), 1.3, 1.3, 1.0, 'bronze_dark', 18)
+    mm.plane(G @ T(0, 1.3, 0.52), 1.5, 2.4, 'glow')
+    mm.prism(G @ T(0, 3.2, 0.2), 3.4, 1.2, 1.8, 'roof')
+    # houses with pyramid roofs
+    for i in range(22):
+        a = i/22*2*PI
+        m4 = (a-PI/4+PI*4) % (PI/2)
+        if m4 < 0.2 or m4 > PI/2-0.2 or min(a, 2*PI-a) < 0.3: continue
+        h = 1.1+rnd.random()*1.1; w = 1.4+rnd.random()*0.6
+        P = L(math.sin(a)*8.75, 0.9, math.cos(a)*8.75, a)
+        mm.box(P @ T(0, h/2, 0), w, h, 1.3, rnd.choice(['stone', 'stone_light', 'stone_dark']))
+        mm.lathe(P @ T(0, h, 0) @ RY(PI/4), [(w*0.78, 0), (0, 0.9)], 4, 'roof')
+        if rnd.random() < 0.5:
+            mm.plane(P @ T(0, h*0.55, 0.66), 0.4, 0.5, 'glow')
+    # balcony rooms (gable roofs, windows, planters)
+    def room(a, r, y, w, h, d, mi):
+        R = L(math.sin(a)*r, y, math.cos(a)*r, a)
+        mm.box(R @ T(0, h/2, 0), w, h, d, mi)
+        mm.prism(R @ T(0, h, 0), w+0.5, 1.3, d+0.6, 'roof')
+        for sx in (-1, 1):
+            mm.plane(R @ T(sx*(w/2+0.01), h*0.55, 0) @ RY(sx*PI/2), 0.7, 0.9, 'glow')
+        mm.box(R @ T(0, h*0.55, d/2+0.04), 1.0, 1.2, 0.08, 'bronze_dark')
+        mm.plane(R @ T(0, h*0.55, d/2+0.09), 0.8, 1.0, 'glow')
+        mm.box(R @ T(0, h*0.28, d/2+0.25), 1.2, 0.3, 0.45, 'bark')
+        bush(mm, R @ T(0, h*0.28+0.2, d/2+0.25), 0.8)
+        return R
+    for k, deg in enumerate((0, 24, -24, 168, 192)):
+        R = room(deg*PI/180, 6.95, 5.45, 2.4, 2.1, 2.2, 'stone_light' if k % 2 else 'stone')
+        if k % 2 == 0: bush(mm, R @ T(0, 2.3+1.3, 0), 0.7)
+    for deg in (0, 180):
+        room(deg*PI/180, 5.0, 9.2, 2.0, 1.8, 1.7, 'stone_light')
+    # towers with onion domes, windows, planters
+    for t in TOWERS:
+        a = t['a']
+        G = L(t['x'], 0.9, t['z'])
+        mm.cyl(G, 1.35, 1.15, 7.0, 'stone', 20)
+        mm.cyl(G @ T(0, 7.0, 0), 1.55, 1.55, 0.35, 'stone_light', 20)
+        mm.torus(G @ T(0, 3.0, 0), 1.2, 0.12, 'trim', seg=20)
+        mm.sph(G @ T(0, 8.5, 0), 1.5, 'coral' if t['i'] % 2 else 'green', sy=1.25, seg=20, rings=12)
+        mm.cone(G @ T(0, 10.0, 0), 0.5, 2.4, 'trim', 10)
+        mm.cyl(G @ T(0, 12.2, 0), 0.07, 0.07, 2.4, 'trim', 6)
+        for yy in (2.6, 4.8):
+            mm.plane(G @ RY(a) @ T(0, yy, 1.28), 0.45, 0.8, 'glow')
+        bush(mm, G @ RY(a) @ T(0, 3.3, 1.7), 0.9)
+    # greenery on terraces, roofs, deck
+    for deg in (17, -17, 90, 270, 180):
+        a = deg*PI/180
+        tree(mm, L(math.sin(a)*8.9, 0.9, math.cos(a)*8.9, a), 1.0)
+    for deg in (55, 75, 100, 255, 285, 310):
+        a = deg*PI/180; bush(mm, L(math.sin(a)*7.4, 5.45, math.cos(a)*7.4), 1.0)
+    for deg in (40, 90, 140, 220, 270, 320):
+        a = deg*PI/180; bush(mm, L(math.sin(a)*5.3, 9.2, math.cos(a)*5.3), 0.9)
+    for deg in (45, 135, 225, 315):
+        a = deg*PI/180; bush(mm, L(math.sin(a)*4.35, 12.95, math.cos(a)*4.35), 0.7)
+    # hanging vines
+    for i in range(14):
+        a = (i/14+0.02)*2*PI; Lg = 2.5+rnd.random()*2.5
+        mm.lathe(L(math.sin(a)*9.6, 0.3, math.cos(a)*9.6), [(0, -Lg), (0.22, 0)], 6, 'leaf2')
+        mm.sph(L(math.sin(a)*9.6, 0.3-Lg*0.5, math.cos(a)*9.6), 0.35, 'leaf3', seg=6, rings=4)
+    # hip sockets and wing sockets
+    for nm, d in LEGDATA.items():
+        H = T(*d['hip'])
+        mm.sph(H, 1.55, 'bronze', seg=14, rings=8)
+        mm.torus(H @ T(0, 0.2, 0), 1.5, 0.22, 'trim', seg=20, rseg=6)
+    for w in WINGS:
+        mm.sph(T(*w['root']), 1.2, 'trim', seg=14, rings=8)
+    return mm
+
+def build_core():
+    mm = Mesher('Core', 'core'); mm.sph(T(0, BODY_H-5.1, 0), 1.9, 'ember', seg=18, rings=12); return mm
+
+def build_jet(j):
+    mm = Mesher('Jet_%d' % j, 'jet_%d' % j)
+    p = JETS[j]
+    mm.lathe(T(*p), [(0, -5.5), (1.1, 0)], 10, 'flame', caps=True)
+    return mm
+
+def build_leg_parts(nm, d):
+    out = []
+    hip, knee, foot = d['hip'], d['knee'], d['foot']
+    tm = Mesher(nm+'_Thigh', nm+'_thigh')
+    M = align_Y(hip, knee-hip)
+    tm.cyl(M, 0.85, 0.62, L1, 'bronze', 12)
+    tm.box(M @ T(0, 2.8, 0), 1.5, 2.6, 1.5, 'stone_dark')
+    tm.torus(M @ T(0, 5.4, 0), 0.88, 0.14, 'trim', seg=16, rseg=6)
+    out.append(tm)
+    sm = Mesher(nm+'_Shin', nm+'_shin')
+    M2 = align_Y(knee, foot-knee)
+    sm.sph(M2, 1.05, 'green', seg=14, rings=8)
+    sm.torus(M2, 1.1, 0.16, 'trim', seg=18, rseg=6)
+    sm.cyl(M2, 0.55, 0.2, L2, 'bronze', 12)
+    sm.torus(M2 @ T(0, 3.4, 0), 0.5, 0.13, 'trim', seg=14, rseg=6)
+    sm.cyl(M2 @ T(0, 5.4, 0), 0.62, 0.35, 2.4, 'trim', 10)
+    out.append(sm)
+    fm = Mesher(nm+'_Foot', nm+'_ik')
+    F = T(*foot)
+    fm.cyl(F, 2.0, 1.5, 0.5, 'bronze_dark', 14)
+    for c in range(3):
+        ca = (c-1)*0.7
+        fm.cone(F @ T(math.sin(ca)*1.5, 0.5, math.cos(ca)*1.5+0.3) @ RY(ca) @ RX(PI/2), 0.34, 1.4, 'trim', 6)
+    out.append(fm)
+    return out
+
+def build_wing_parts(w):
+    nm = w['name']; F = w['Frest']; out = []
+    def part(pname, bone):
+        return Mesher(nm+'_'+pname, nm+'_'+bone)
+    arm = part('Arm', 'arm')
+    Ma = align_Y(Vector(F['arm'].translation), F['arm'] @ Vector((1, 0, 0)) - Vector(F['arm'].translation) if False else (Vector(F['forearm'].translation)-Vector(F['arm'].translation)))
+    arm.cyl(Ma, 0.6, 0.42, WL1, 'bronze', 10)
+    arm.torus(Ma @ T(0, 2.2, 0), 0.62, 0.12, 'trim', seg=14, rseg=6)
+    out.append(arm)
+    fa = part('Forearm', 'forearm')
+    Mf = align_Y(Vector(F['forearm'].translation), Vector(F['hand'].translation)-Vector(F['forearm'].translation))
+    fa.sph(Mf, 0.7, 'coral' if w['k'] else 'green', seg=12, rings=8)
+    fa.cyl(Mf, 0.42, 0.3, WL2, 'bronze', 10)
+    out.append(fa)
+    hd = part('Hand', 'hand'); hd.sph(T(*F['hand'].translation), 0.5, 'trim', seg=10, rings=6); out.append(hd)
+    for i in range(4):
+        fm = part('Finger%d' % i, 'f%d' % i)
+        o = Vector(F['hand'].translation); tip = Vector((F['f%d' % i] @ T(FL[i], 0, 0)).translation)
+        Mfi = align_Y(o, tip-o)
+        fm.cyl(Mfi, 0.2, 0.08, FL[i], 'trim', 8)
+        fm.sph(T(*tip), 0.2, 'coral' if w['k'] else 'green', seg=6, rings=4)
+        out.append(fm)
+    return out
+
+def build_membrane(w):
+    nm = w['name']; F = w['Frest']; k = w['k']; s = w['s']
+    bm = bmesh.new()
+    R = Vector((s*(3.0 if k else 3.2), (3.0 if k else 3.5)+BODY_H, -10.5 if k else -5.5))
+    S = Vector(F['arm'].translation); E = Vector(F['forearm'].translation); W = Vector(F['hand'].translation)
+    Ts = [Vector((F['f%d' % i] @ T(FL[i], 0, 0)).translation) for i in range(4)]
+    pts = [('R', R, 'body'), ('S', S, nm+'_arm'), ('E', E, nm+'_forearm'), ('W', W, nm+'_hand')] + \
+          [('T', Ts[i], nm+'_f%d' % i) for i in range(4)]
+    cols = ({'R': (0.36, 0.10, 0.07), 'S': (0.5, 0.16, 0.09), 'E': (0.72, 0.28, 0.14), 'W': (0.82, 0.45, 0.32), 'T': (0.92, 0.75, 0.68)} if k else
+            {'R': (0.04, 0.26, 0.12), 'S': (0.07, 0.38, 0.17), 'E': (0.12, 0.54, 0.26), 'W': (0.22, 0.7, 0.34), 'T': (0.62, 0.95, 0.6)})
+    cl = bm.verts.layers.color.new('Col')
+    vs = []
+    for (role, p, bone) in pts:
+        v = bm.verts.new(SW @ p); v[cl] = cols[role]+(1.0,); vs.append(v)
+    R_, S_, E_, W_, T0, T1, T2, T3 = vs
+    for tri in ((R_, S_, E_), (R_, E_, W_), (R_, W_, T0), (R_, T0, T1), (R_, T1, T2), (R_, T2, T3)):
+        f = bm.faces.new(tri); f.material_index = M_['membrane_aft' if k else 'membrane_fore']; f.smooth = True
+    me = bpy.data.meshes.new(nm+'_Membrane'); bm.to_mesh(me); bm.free()
+    for m in MATLIST: me.materials.append(m)
+    ob = bpy.data.objects.new(nm+'_Membrane', me); col.objects.link(ob); ob.parent = arm_obj
+    md = ob.modifiers.new('Armature', 'ARMATURE'); md.object = arm_obj
+    groups = {}
+    for idx, (role, p, bone) in enumerate(pts):
+        if bone not in groups: groups[bone] = ob.vertex_groups.new(name=bone)
+        groups[bone].add([idx], 1.0, 'REPLACE')
+    return ob
+
+def build_flag(t):
+    i = t['i']; cols_ = ['flag_green', 'flag_coral', 'flag_stone', 'flag_green']
+    bm = bmesh.new(); base = Vector((t['x'], 14.3, t['z']))
+    rows = 7; cs = []
+    for c in range(rows):
+        z = base.z-4.6*c/(rows-1)
+        cs.append((bm.verts.new(SW @ Vector((base.x, base.y-0.6, z))), bm.verts.new(SW @ Vector((base.x, base.y+0.6, z))), z))
+    for c in range(rows-1):
+        f = bm.faces.new((cs[c][0], cs[c+1][0], cs[c+1][1], cs[c][1])); f.material_index = M_[cols_[i]]
+    me = bpy.data.meshes.new('Flag_%d' % i); bm.to_mesh(me); bm.free()
+    for m in MATLIST: me.materials.append(m)
+    ob = bpy.data.objects.new('Flag_%d' % i, me); col.objects.link(ob); ob.parent = arm_obj
+    ob.modifiers.new('Armature', 'ARMATURE').object = arm_obj
+    for c in range(rows):
+        frac = c/(rows-1)*3
+        k0 = min(int(frac), 2); k1 = min(k0+1, 2)
+        wts = {}
+        # blend weights between neighbouring chain bones
+        f = frac-k0
+        if k0 == 2: wts[2] = 1.0
+        else: wts[k0] = 1-f; wts[k1] = f
+        for kk, wv in wts.items():
+            vg = ob.vertex_groups.get('flag_%d_%d' % (i, kk)) or ob.vertex_groups.new(name='flag_%d_%d' % (i, kk))
+            for vi in (2*c, 2*c+1): vg.add([vi], wv, 'REPLACE')
+    return ob
+
+objs = []
+objs.append(build_body().to_object(arm_obj, col))
+objs.append(build_core().to_object(arm_obj, col))
+for j in range(4): objs.append(build_jet(j).to_object(arm_obj, col))
+for nm, d in LEGDATA.items():
+    for m in build_leg_parts(nm, d): objs.append(m.to_object(arm_obj, col))
+for w in WINGS:
+    for m in build_wing_parts(w): objs.append(m.to_object(arm_obj, col))
+    objs.append(build_membrane(w))
+for t in TOWERS: objs.append(build_flag(t))
+
+# soft world + camera for the .blend
+world = bpy.data.worlds.new('Dusk'); scene.world = world; world.use_nodes = True
+world.node_tree.nodes['Background'].inputs['Color'].default_value = (0.55, 0.5, 0.48, 1)
+sun = bpy.data.lights.new('Sun', 'SUN'); sun.energy = 3.0
+so = bpy.data.objects.new('Sun', sun); col.objects.link(so); so.rotation_euler = (0.9, 0.2, 0.6)
+bpy.ops.wm.save_as_mainfile(filepath=os.path.join(OUT, 'dune_strider.blend'))
+print('SAVED blend; objects:', len(objs))
+
+# ---------------------------------------------------------------- exports
+arm_obj.animation_data.action = bpy.data.actions['Walk']
+scene.frame_set(1)
+props = bpy.ops.export_scene.gltf.get_rna_type().properties.keys()
+kw = dict(filepath=os.path.join(OUT, 'dune_strider.glb'), export_format='GLB', export_animations=True,
+          export_skins=True, export_yup=True, export_apply=False, export_cameras=False, export_lights=False)
+if 'export_animation_mode' in props: kw['export_animation_mode'] = 'ACTIONS'
+if 'export_force_sampling' in props: kw['export_force_sampling'] = True
+if 'export_def_bones' in props: kw['export_def_bones'] = False
+if 'export_optimize_animation_size' in props: kw['export_optimize_animation_size'] = False
+if 'export_anim_single_armature' in props: kw['export_anim_single_armature'] = True
+kw = {k: v for k, v in kw.items() if k in props}
+bpy.ops.export_scene.gltf(**kw)
+print('SAVED glb')
+
+# STL: static rest pose, meshes only, one file
+for o in bpy.data.objects: o.select_set(False)
+for o in objs: o.select_set(True)
+arm_obj.animation_data.action = None
+for pb in arm_obj.pose.bones:
+    pb.location = (0, 0, 0); pb.rotation_quaternion = (1, 0, 0, 0); pb.scale = (1, 1, 1)
+bpy.context.view_layer.update()
+skip_flames = [o for o in objs if o.name.startswith('Jet_')]
+for o in skip_flames: o.select_set(False)
+try:
+    bpy.ops.wm.stl_export(filepath=os.path.join(OUT, 'dune_strider.stl'), export_selected_objects=True, apply_modifiers=True)
+except Exception as e:
+    print('stl_export failed', e)
+    bpy.ops.export_mesh.stl(filepath=os.path.join(OUT, 'dune_strider.stl'), use_selection=True)
+print('SAVED stl')
