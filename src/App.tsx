@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import GuitarStage, {
   DEBUG_STORAGE_KEY,
   DEFAULT_NECK_PERP_OFFSET,
@@ -10,8 +10,9 @@ import GuitarStage, {
   type PreviewChord,
 } from "./components/GuitarStage";
 import {
+  DEFAULT_METAL_RIG,
   PRESET_LIST, guitarEngine,
-  type AudioEngineState, type PresetId, type Stroke,
+  type AudioEngineState, type MetalRigSettings, type PresetId, type Stroke,
 } from "./lib/audio";
 import type { Handedness, Side } from "./lib/gestures";
 import { TUNINGS, type ConfirmedChord, type TuningId } from "./lib/music";
@@ -65,12 +66,274 @@ function isDebugEnabled(): boolean {
   }
 }
 
+type GuideTab = "hands" | "mouse" | "gestures";
+
+function InstructionsGlassSheet({ onClose }: { onClose: () => void }) {
+  const [tab, setTab] = useState<GuideTab>("hands");
+
+  return (
+    <section
+      id="camera-instructions"
+      className="glass-popover-sheet"
+      aria-label="Playing instructions"
+    >
+      <div className="settings-heading">
+        <h1>Playing Guide</h1>
+        <button
+          type="button"
+          className="settings-close"
+          onClick={onClose}
+          aria-label="Close instructions"
+        >
+          <CloseIcon />
+        </button>
+      </div>
+
+      <p className="font-ny-medium mb-3 text-[13px] leading-relaxed text-white/80">
+        Perform on a full-scale 3D electric rig using live camera tracking or instant mouse and keyboard controls.
+      </p>
+
+      {/* Interactive Mode Segmented Pill */}
+      <div className="preset-group mb-3.5" role="tablist" aria-label="Instruction mode">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "hands"}
+          className={`preset-btn${tab === "hands" ? " is-active" : ""}`}
+          onClick={() => setTab("hands")}
+        >
+          Two Hands
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "mouse"}
+          className={`preset-btn${tab === "mouse" ? " is-active" : ""}`}
+          onClick={() => setTab("mouse")}
+        >
+          Mouse &amp; 1–8
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "gestures"}
+          className={`preset-btn${tab === "gestures" ? " is-active" : ""}`}
+          onClick={() => setTab("gestures")}
+        >
+          Chugs &amp; Mute
+        </button>
+      </div>
+
+      {tab === "hands" && (
+        <div className="space-y-2.5 text-[12px] leading-relaxed text-white/85">
+          <div className="rounded-2xl border border-white/15 bg-white/6 p-3">
+            <div className="font-ny-medium text-[13.5px] text-white">1. Hold Playing Posture (3s Lock)</div>
+            <p className="mt-1 text-[11.5px] text-white/65">
+              Tap the camera icon and hold both hands at playing width for 3 seconds to lock the 3D guitar scale to your body.
+            </p>
+          </div>
+          <div className="rounded-2xl border border-white/15 bg-white/6 p-3">
+            <div className="font-ny-medium text-[13.5px] text-white">2. Slide Fret Hand Along Neck</div>
+            <p className="mt-1 text-[11.5px] text-white/65">
+              Move your fretting hand horizontally across fret zones to shift moveable power chords (E5, F5, G5, A5, C5, D5) and open chords.
+            </p>
+          </div>
+          <div className="rounded-2xl border border-white/15 bg-white/6 p-3">
+            <div className="font-ny-medium text-[13.5px] text-white">3. Sweep Across Strings</div>
+            <p className="mt-1 text-[11.5px] text-white/65">
+              Sweep your strumming hand vertically through the strings—faster sweeps drive harder pick attack and tube saturation.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {tab === "mouse" && (
+        <div className="space-y-2.5 text-[12px] leading-relaxed text-white/85">
+          <div className="rounded-2xl border border-white/15 bg-white/6 p-3">
+            <div className="font-ny-medium text-[13.5px] text-white">Click &amp; Drag Across Strings</div>
+            <p className="mt-1 text-[11.5px] text-white/65">
+              No camera needed—click and drag vertically across any of the 6 3D strings on stage to strum downstrokes or upstrokes immediately.
+            </p>
+          </div>
+          <div className="rounded-2xl border border-white/15 bg-white/6 p-3">
+            <div className="font-ny-medium text-[13.5px] text-white">Keys 1–8 Instant Chord Bank</div>
+            <p className="mt-1 text-[11.5px] text-white/65">
+              Press <span className="font-semibold text-[#2997ff]">1–8</span> on your keyboard (or tap pills on the bottom-left chord card) to switch between E5, G5, A5, D5, C5, Em, Am, and G.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {tab === "gestures" && (
+        <div className="space-y-2.5 text-[12px] leading-relaxed text-white/85">
+          <div className="rounded-2xl border border-white/15 bg-white/6 p-3">
+            <div className="font-ny-medium text-[13.5px] text-white">Flat Palm Mute (Chug)</div>
+            <p className="mt-1 text-[11.5px] text-white/65">
+              Rest a flat, closed-finger hand near the bridge to engage tight 90 ms palm-muted chugs with 125 Hz cabinet thump.
+            </p>
+          </div>
+          <div className="rounded-2xl border border-white/15 bg-white/6 p-3">
+            <div className="font-ny-medium text-[13.5px] text-white">Closed Fist Immediate Choke</div>
+            <p className="mt-1 text-[11.5px] text-white/65">
+              Close either hand into a fist to choke all ringing strings to dead silence in 20 ms.
+            </p>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function MetalPedalboardStrip({ rig }: { rig: MetalRigSettings }) {
+  const [collapsed, setCollapsed] = useState(false);
+
+  const updateField = <K extends keyof MetalRigSettings>(key: K, value: number) => {
+    guitarEngine.setRig({ [key]: value });
+  };
+
+  return (
+    <div className="liquid-glass pointer-events-auto rounded-2xl px-4 py-2.5 text-white">
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <span className="h-2 w-2 rounded-full bg-[#2997ff] shadow-[0_0_8px_rgba(41,151,255,0.85)]" />
+          <span className="font-ny-medium text-[13px] text-white/95">
+            Metal Amp &amp; Pedalboard
+          </span>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => guitarEngine.setRig({ ...DEFAULT_METAL_RIG })}
+            className="glass-pill-btn py-1! px-2.5! text-[10.5px]!"
+          >
+            Reset
+          </button>
+          <button
+            type="button"
+            onClick={() => setCollapsed((c) => !c)}
+            className="glass-pill-btn py-1! px-2.5! text-[10.5px]!"
+          >
+            {collapsed ? "Expand" : "Hide"}
+          </button>
+        </div>
+      </div>
+
+      {!collapsed && (
+        <div className="mt-2.5 grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-3 lg:grid-cols-6">
+          <label className="flex flex-col gap-1">
+            <div className="flex justify-between text-[10.5px] font-normal text-white/65">
+              <span>Gain</span>
+              <span className="font-mono text-[#2997ff]">{Math.round(rig.gain * 100)}%</span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.01}
+              value={rig.gain}
+              onChange={(e) => updateField("gain", parseFloat(e.target.value))}
+              className="h-1.5 w-full cursor-pointer accent-[#0066cc]"
+            />
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <div className="flex justify-between text-[10.5px] font-normal text-white/65">
+              <span>Tightness</span>
+              <span className="font-mono text-[#2997ff]">{Math.round(rig.tightnessHz)} Hz</span>
+            </div>
+            <input
+              type="range"
+              min={60}
+              max={260}
+              step={2}
+              value={rig.tightnessHz}
+              onChange={(e) => updateField("tightnessHz", parseFloat(e.target.value))}
+              className="h-1.5 w-full cursor-pointer accent-[#0066cc]"
+            />
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <div className="flex justify-between text-[10.5px] font-normal text-white/65">
+              <span>Mid Scoop</span>
+              <span className="font-mono text-[#2997ff]">
+                {rig.midScoopDb > 0 ? `+${rig.midScoopDb.toFixed(1)}` : rig.midScoopDb.toFixed(1)} dB
+              </span>
+            </div>
+            <input
+              type="range"
+              min={-12}
+              max={6}
+              step={0.5}
+              value={rig.midScoopDb}
+              onChange={(e) => updateField("midScoopDb", parseFloat(e.target.value))}
+              className="h-1.5 w-full cursor-pointer accent-[#0066cc]"
+            />
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <div className="flex justify-between text-[10.5px] font-normal text-white/65">
+              <span>Presence</span>
+              <span className="font-mono text-[#2997ff]">
+                {rig.presenceDb > 0 ? `+${rig.presenceDb.toFixed(1)}` : rig.presenceDb.toFixed(1)} dB
+              </span>
+            </div>
+            <input
+              type="range"
+              min={-6}
+              max={10}
+              step={0.5}
+              value={rig.presenceDb}
+              onChange={(e) => updateField("presenceDb", parseFloat(e.target.value))}
+              className="h-1.5 w-full cursor-pointer accent-[#0066cc]"
+            />
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <div className="flex justify-between text-[10.5px] font-normal text-white/65">
+              <span>Gate Thresh</span>
+              <span className="font-mono text-emerald-300">{Math.round(rig.gateThreshold * 100)}%</span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.01}
+              value={rig.gateThreshold}
+              onChange={(e) => updateField("gateThreshold", parseFloat(e.target.value))}
+              className="h-1.5 w-full cursor-pointer accent-emerald-400"
+            />
+          </label>
+
+          <label className="flex flex-col gap-1">
+            <div className="flex justify-between text-[10.5px] font-normal text-white/65">
+              <span>Gate Hold</span>
+              <span className="font-mono text-emerald-300">{Math.round(rig.gateHoldMs)} ms</span>
+            </div>
+            <input
+              type="range"
+              min={20}
+              max={250}
+              step={5}
+              value={rig.gateHoldMs}
+              onChange={(e) => updateField("gateHoldMs", parseFloat(e.target.value))}
+              className="h-1.5 w-full cursor-pointer accent-emerald-400"
+            />
+          </label>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function App() {
   const [audioState, setAudioState] = useState<AudioEngineState>(() => guitarEngine.getState());
   const [cameraOn, setCameraOn] = useState(false);
   const [cameraBusy, setCameraBusy] = useState(false);
   const [unlocking, setUnlocking] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showInstructions, setShowInstructions] = useState(false);
+  const [tuningMenuOpen, setTuningMenuOpen] = useState(false);
   const [swapHands, setSwapHands] = useState(false);
   const [showSkeleton, setShowSkeleton] = useState(false);
   const [debugMode, setDebugMode] = useState<boolean>(isDebugEnabled);
@@ -92,6 +355,7 @@ export default function App() {
     calibrating: false,
   });
   const [previewChord, setPreviewChord] = useState<PreviewChord>(null);
+  const tuningDropdownRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const unsub = guitarEngine.subscribe(setAudioState);
@@ -105,10 +369,17 @@ export default function App() {
         setNeckPerpOffset(loadSavedNumber(NECK_PERP_STORAGE_KEY, DEFAULT_NECK_PERP_OFFSET, -3, 3));
       }
     };
+    const onDocClick = (ev: MouseEvent) => {
+      if (tuningDropdownRef.current && !tuningDropdownRef.current.contains(ev.target as Node)) {
+        setTuningMenuOpen(false);
+      }
+    };
     window.addEventListener("storage", onStorage);
+    document.addEventListener("mousedown", onDocClick);
     return () => {
       unsub();
       window.removeEventListener("storage", onStorage);
+      document.removeEventListener("mousedown", onDocClick);
     };
   }, []);
 
@@ -139,7 +410,6 @@ export default function App() {
     setHandedness(next);
   }, []);
 
-  // Song mode chord matcher hook (ready for Prompt 7 integration)
   const onSongChordMatch = useCallback((_chord: ConfirmedChord | null) => {}, []);
   const onRoles = useCallback((_fret: Side | null, _strum: Side | null) => {}, []);
   const onStrum = useCallback((_chordName: string | null, _stroke: Stroke, _intensity: number) => {}, []);
@@ -179,6 +449,7 @@ export default function App() {
   const handleTuning = (tuningId: TuningId) => {
     void guitarEngine.unlock();
     guitarEngine.setTuning(tuningId);
+    setTuningMenuOpen(false);
   };
 
   const handleRecalibrate = async () => {
@@ -191,7 +462,6 @@ export default function App() {
 
   const handleTestStrum = async () => {
     await guitarEngine.unlock();
-    // Audition an E-style voicing (power chord on Metal/Drop tunings)
     const isHeavy = audioState.presetId === "metal";
     const isDrop = audioState.tuningId === "dropD" || audioState.tuningId === "dropC";
     const frets = isDrop && isHeavy
@@ -257,7 +527,7 @@ export default function App() {
                   : confirmedChord
                     ? confirmedChord.fretPosition > 0
                       ? `Fret ${confirmedChord.fretPosition}`
-                      : "Open pos"
+                      : "Open Position"
                     : "Chord"}
             </span>
             <span
@@ -298,42 +568,66 @@ export default function App() {
           </div>
         )}
 
+        {/* Top-Right 3 Interactive Circular Liquid Glass Icon Buttons (44 × 44px) */}
         <div className="camera-controls">
           <button
             type="button"
-            className={`control-pill settings-pill${showSettings ? " is-selected" : ""}`}
+            className={`glass-icon-btn${showInstructions ? " is-selected" : ""}`}
+            onClick={() => {
+              setShowSettings(false);
+              setShowInstructions((shown) => !shown);
+            }}
+            aria-expanded={showInstructions}
+            aria-controls="camera-instructions"
+            aria-label="Playing instructions"
+            title="Playing instructions"
+          >
+            <InstructionsIcon />
+          </button>
+
+          <button
+            type="button"
+            className={`glass-icon-btn${showSettings ? " is-selected" : ""}`}
             onClick={() => {
               setDebugMode(isDebugEnabled());
               setPalmOffsetRatio(loadSavedNumber(PALM_OFFSET_STORAGE_KEY, DEFAULT_PALM_OFFSET_RATIO, 0, 1));
               setNeckPerpOffset(loadSavedNumber(NECK_PERP_STORAGE_KEY, DEFAULT_NECK_PERP_OFFSET, -3, 3));
+              setShowInstructions(false);
               setShowSettings((shown) => !shown);
             }}
             aria-expanded={showSettings}
             aria-controls="camera-settings"
+            aria-label="Settings"
+            title="Settings"
           >
             <SettingsIcon />
-            Settings
           </button>
+
           <button
             type="button"
-            className={`control-pill camera-pill${cameraOn ? " is-live" : ""}`}
+            className={`glass-icon-btn ${cameraOn ? "is-live" : "is-camera-primary"}`}
             onClick={cameraOn ? stopCamera : startCamera}
             disabled={cameraBusy || (!cameraOn && !canStart)}
             aria-label={cameraOn ? "Stop camera" : "Start camera"}
+            title={cameraOn ? "Stop camera" : "Start camera"}
           >
-            <span className="control-status-dot" />
-            {cameraBusy
-              ? "Starting"
-              : cameraOn
-                ? "Stop camera"
-                : !canStart
-                  ? "Loading…"
-                  : "Start camera"}
+            {cameraOn && <span className="glass-icon-dot" />}
+            {cameraOn ? <CameraOffIcon /> : <CameraIcon />}
           </button>
         </div>
 
+        <div className="pointer-events-none absolute inset-x-4 bottom-4 z-20 flex justify-end">
+          <div className="w-full max-w-4xl">
+            <MetalPedalboardStrip rig={audioState.rig} />
+          </div>
+        </div>
+
+        {showInstructions && (
+          <InstructionsGlassSheet onClose={() => setShowInstructions(false)} />
+        )}
+
         {showSettings && (
-          <section id="camera-settings" className="settings-panel" aria-label="Camera settings">
+          <section id="camera-settings" className="glass-popover-sheet" aria-label="Camera settings">
             <div className="settings-heading">
               <h1>Settings</h1>
               <button
@@ -374,23 +668,55 @@ export default function App() {
               </div>
             </div>
 
-            <label className="setting-row">
+            {/* Custom Liquid Glass Tuning Dropdown */}
+            <div className="setting-row relative" ref={tuningDropdownRef}>
               <div>
                 <span className="setting-label">Tuning</span>
                 <span className="calibration-state">{activeTuning.shortNotes}</span>
               </div>
-              <select
-                value={audioState.tuningId}
-                onChange={(event) => handleTuning(event.target.value as TuningId)}
-                aria-label="Guitar tuning"
-              >
-                {TUNINGS.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.label}
-                  </option>
-                ))}
-              </select>
-            </label>
+
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setTuningMenuOpen((o) => !o)}
+                  aria-haspopup="listbox"
+                  aria-expanded={tuningMenuOpen}
+                  className="glass-pill-btn inline-flex items-center gap-1.5 font-semibold"
+                >
+                  <span>{activeTuning.label}</span>
+                  <ChevronDownIcon />
+                </button>
+
+                {tuningMenuOpen && (
+                  <div
+                    role="listbox"
+                    aria-label="Guitar tuning"
+                    className="liquid-glass-elevated absolute right-0 z-30 mt-2 w-48 overflow-hidden rounded-2xl p-1.5"
+                  >
+                    {TUNINGS.map((t) => {
+                      const active = t.id === audioState.tuningId;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          role="option"
+                          aria-selected={active}
+                          onClick={() => handleTuning(t.id)}
+                          className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-[11.5px] transition ${
+                            active
+                              ? "bg-[#0066cc] font-semibold text-white"
+                              : "text-white/85 hover:bg-white/10"
+                          }`}
+                        >
+                          <span>{t.label}</span>
+                          <span className="font-mono text-[9.5px] opacity-70">{t.shortNotes}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
 
             <div className="calibration-row">
               <div>
@@ -402,6 +728,7 @@ export default function App() {
               <div className="inline-actions">
                 <button
                   type="button"
+                  className="glass-pill-btn"
                   onClick={handleTestStrum}
                   disabled={!audioState.samplerReady}
                 >
@@ -409,6 +736,7 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  className="glass-pill-btn"
                   onClick={() => {
                     setPreviewChord(null);
                     guitarEngine.immediateMute();
@@ -425,7 +753,7 @@ export default function App() {
                 <span className="setting-label">Handedness</span>
                 <span className="calibration-state">{handednessCaption}</span>
               </div>
-              <button type="button" onClick={handleFlipHands}>
+              <button type="button" className="glass-pill-btn" onClick={handleFlipHands}>
                 Flip Hands
               </button>
             </div>
@@ -473,7 +801,7 @@ export default function App() {
                   </button>
                 </div>
 
-                <label className="setting-range setting-range-compact">
+                <label className="setting-range-compact">
                   <span>
                     <span>palmOffsetRatio</span>
                     <output>{palmOffsetRatio.toFixed(2)}</output>
@@ -488,7 +816,7 @@ export default function App() {
                   />
                 </label>
 
-                <label className="setting-range setting-range-compact">
+                <label className="setting-range-compact">
                   <span>
                     <span>neckPerpOffset (× sp)</span>
                     <output>{neckPerpOffset >= 0 ? `+${neckPerpOffset.toFixed(2)}` : neckPerpOffset.toFixed(2)}</output>
@@ -505,7 +833,7 @@ export default function App() {
               </div>
             )}
 
-            <p className="settings-footer">
+            <p className="settings-footer font-ny-medium">
               Slide fret hand along the neck to shift moveable power chords. Flat hand palm-mutes; closed fist mutes.
               {audioState.loadError ? ` (${audioState.loadError})` : ""}
             </p>
@@ -525,11 +853,48 @@ function SpeakerIcon() {
   );
 }
 
+function InstructionsIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <circle cx="10" cy="10" r="7.25" />
+      <path d="M8.1 7.65a2.1 2.1 0 0 1 3.95.95c0 1.35-2.05 1.85-2.05 3.1" />
+      <circle cx="10" cy="14.3" r="0.65" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
 function SettingsIcon() {
   return (
     <svg viewBox="0 0 20 20" aria-hidden="true">
       <path d="M10 3.25v1.5m0 10.5v1.5m6.75-6.75h-1.5m-10.5 0h-1.5m11.03-4.78-1.06 1.06m-7.44 7.44-1.06 1.06m9.56 0-1.06-1.06m-7.44-7.44L4.72 5.22" />
       <circle cx="10" cy="10" r="3.15" />
+    </svg>
+  );
+}
+
+function CameraIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <rect x="2.75" y="5.5" width="10.25" height="9" rx="2.2" />
+      <path d="m13 8.5 4.25-2.25v7.5L13 11.5" />
+    </svg>
+  );
+}
+
+function CameraOffIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <rect x="2.75" y="5.5" width="10.25" height="9" rx="2.2" />
+      <path d="m13 8.5 4.25-2.25v7.5L13 11.5" />
+      <path d="M3 3 17 17" />
+    </svg>
+  );
+}
+
+function ChevronDownIcon() {
+  return (
+    <svg viewBox="0 0 16 16" className="h-3.5 w-3.5" aria-hidden="true">
+      <path d="m4 6 4 4 4-4" />
     </svg>
   );
 }
