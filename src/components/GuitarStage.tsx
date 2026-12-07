@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import * as THREE from "three";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { FilesetResolver, HandLandmarker } from "@mediapipe/tasks-vision";
 import type { GuitarEngine, Stroke } from "../lib/audio";
 import {
@@ -25,6 +27,7 @@ import {
 const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/wasm";
 const MODEL_URL =
   "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+const GUITAR_GLB_URL = "/models/guitar.glb";
 
 let landmarkerPromise: Promise<HandLandmarker> | null = null;
 
@@ -94,24 +97,22 @@ const DEFAULT_IDLE_SCALE = 0.86;
 const MIN_SCALE = 0.35;
 const MAX_SCALE = 2.2;
 
-// ── SECTION 2: Fixed SG electric guitar proportions (at 1280px reference width) ──
-// Immutable identity constants — NEVER mutated at runtime.
+// ── Locked Section 3A: Natural SG electric guitar proportions (at 1280px ref) ──
 export const GUITAR_CONSTANTS = Object.freeze({
   TOTAL_LENGTH_PX: 820,
   NECK_LENGTH_PX: 451,
-  NUT_WIDTH_PX: 48,
-  BODY_JOIN_WIDTH_PX: 60,
+  NUT_WIDTH_PX: 36,
+  BODY_JOIN_WIDTH_PX: 46,
   HEADSTOCK_LENGTH_PX: 148,
   BODY_LENGTH_PX: 369,
   BODY_MAX_WIDTH_PX: 296,
-  TOTAL_STRING_SPREAD_PX: 72,
-  STRING_SPACING_PX: 14.4,
+  TOTAL_STRING_SPREAD_PX: 38,
+  STRING_SPACING_PX: 7.6,
   ASPECT_RATIO: 820 / 296,
 });
 
 type GuitarConstants = typeof GUITAR_CONSTANTS;
 
-// Precomputed reference frozen arrays (at 1280px, resolutionScale = 1)
 function computeFretPositions(neckLengthPx: number): readonly number[] {
   const arr: number[] = [];
   for (let n = 0; n <= FRET_COUNT; n++) {
@@ -122,12 +123,12 @@ function computeFretPositions(neckLengthPx: number): readonly number[] {
 
 function computeStringPixelY(totalSpreadPx: number, spacingPx: number): readonly number[] {
   const arr = new Array<number>(STRINGS);
-  arr[5] = -totalSpreadPx / 2;                   // high e
+  arr[5] = -totalSpreadPx / 2;                   // high e (top on screen)
   arr[4] = -totalSpreadPx / 2 + spacingPx * 1;   // B
   arr[3] = -totalSpreadPx / 2 + spacingPx * 2;   // G
   arr[2] = -totalSpreadPx / 2 + spacingPx * 3;   // D
   arr[1] = -totalSpreadPx / 2 + spacingPx * 4;   // A
-  arr[0] = +totalSpreadPx / 2;                   // low E
+  arr[0] = +totalSpreadPx / 2;                   // low E (bottom on screen)
   return Object.freeze(arr);
 }
 
@@ -150,50 +151,38 @@ type RuntimeGeometry = ReturnType<typeof buildRuntimeGeometry>;
 // Reference hardware X positions (at 1280px ref, scaled strictly by `rs`)
 const REF_BRIDGE_X = 608;
 const REF_TAILPIECE_X = 656;
-const REF_HUMBUCKER_XS = Object.freeze([466, 536]);
-const REF_KNOBS: ReadonlyArray<readonly [number, number]> = Object.freeze([
-  [654, 78],
-  [700, 68],
-  [680, 108],
-  [726, 98],
-]);
-// 3+3 headstock tuning posts matching stringPixelY[0..5] with zero string crossover
 const REF_TUNER_POSTS: ReadonlyArray<{ x: number; y: number; buttonY: number }> = Object.freeze([
-  { x: -38, y: 23, buttonY: 46 },    // string 0 (low E, bottom)
-  { x: -76, y: 26, buttonY: 49 },    // string 1 (A)
-  { x: -114, y: 29, buttonY: 52 },   // string 2 (D)
-  { x: -114, y: -29, buttonY: -52 }, // string 3 (G)
-  { x: -76, y: -26, buttonY: -49 },  // string 4 (B)
-  { x: -38, y: -23, buttonY: -46 },  // string 5 (high e, top)
+  { x: -38, y: 16, buttonY: 42 },    // string 0 (low E, bottom)
+  { x: -76, y: 18, buttonY: 45 },    // string 1 (A)
+  { x: -114, y: 20, buttonY: 48 },   // string 2 (D)
+  { x: -114, y: -20, buttonY: -48 }, // string 3 (G)
+  { x: -76, y: -18, buttonY: -45 },  // string 4 (B)
+  { x: -38, y: -16, buttonY: -42 },  // string 5 (high e, top)
 ]);
 
-const MARKER_FRET_SET = new Set([3, 5, 7, 9, 12, 15, 17, 19, 24]);
-const SINGLE_DOT_FRETS = [3, 5, 7, 9, 15, 17, 19] as const;
-const DOUBLE_DOT_FRETS = [12, 24] as const;
+// Exact GLB coordinate anchors from Solid-body electric guitar (Innerscene CC0)
+const GLB_NUT_Y = 0.7677;
+const GLB_BRIDGE_Y = 0.1200;
+const GLB_STRING_Z = 0.0432;
+const GLB_UNIT_TO_REF_PX = REF_BRIDGE_X / (GLB_NUT_Y - GLB_BRIDGE_Y); // ~938.706 px/m
 
-// ── Calibration countdown constants (Sections 3 & 4) ────────────────────────
+// ── Calibration countdown constants ─────────────────────────────────────────
 const CALIB_DURATION_MS = 3000;
 const CALIB_SAMPLE_INTERVAL_MS = 100;
 const RESIZE_RECALIB_DEBOUNCE_MS = 280;
 
 // ── String vibration (Tone.js synced) ───────────────────────────────────────
-const VISUAL_STRING_HZ: readonly number[] = [1.4, 1.8, 2.2, 2.8, 3.4, 4.2];
+const VISUAL_STRING_HZ: readonly number[] = [7.5, 9.2, 11.4, 14.0, 17.2, 21.0];
 const NORMAL_DECAY_SEC = 1.8;
 const PALM_MUTE_DECAY_SEC = 0.08;
-const AMPLITUDE_RATIO = 0.32;
-const AMPLITUDE_STOP_PX = 0.3;
-
-// ── String colors & gauges ──────────────────────────────────────────────────
-const REST_COLOR = "rgba(200, 200, 220, 0.6)";
-const ACTIVE_CANVAS_FILTER = "drop-shadow(0 0 3px #FFB300)";
-const WOUND_BASE_WIDTH = 2.5;
-const PLAIN_BASE_WIDTH = 1.2;
+const AMPLITUDE_RATIO = 0.36;
+const AMPLITUDE_STOP_PX = 0.25;
 
 // ── Tier 1: Chord detection (fretting hand) ─────────────────────────────────
 const CHORD_HOLD_MS = 140;
 const CHORD_GRACE_MS = 800;
 
-// ── Tier 2: Strum detection (strumming hand) ────────────────────────────────
+// ── Locked Section 3C: Tier 2 Strum detection (strumming hand) ──────────────
 const STRUM_MIN_VELOCITY = 0.010;      // string spacings per ms
 const STRUM_VERTICAL_RATIO = 2.5;      // |dy| > 2.5 * |dx|
 const STRING_HIT_PADDING_RATIO = 0.42; // 42% padding each side = 84% coverage, 16% dead zone
@@ -219,7 +208,7 @@ function normalizeStrumVelocity(rawVelocity: number): number {
   return clamped * clamped;
 }
 
-// ── Transform smoothing (Section 5: position & rotation ONLY; scale is locked) ─
+// ── Transform smoothing (position & rotation ONLY; scale is locked) ─────────
 const ANGLE_EMA_ALPHA = 0.12;
 const POS_EMA_ALPHA = 0.18;
 const MAX_TILT_RAD = (35 * Math.PI) / 180;
@@ -233,11 +222,6 @@ export const DEBUG_STORAGE_KEY = "airfret_debug";
 export const PALM_OFFSET_STORAGE_KEY = "airfret_palm_offset_ratio";
 export const NECK_PERP_STORAGE_KEY = "airfret_neck_perp_offset";
 
-/**
- * Unit vector perpendicular to the neck axis pointing toward the finger side
- * (visually upward on screen) for both right-handed and left-handed angles.
- * Negative multiplier moves toward the thumb side (below the neck visually).
- */
 function neckPerpVector(guitarAngle: number): Pt {
   const flipped = Math.cos(guitarAngle) < 0;
   const perpAngle = flipped ? guitarAngle + Math.PI / 2 : guitarAngle - Math.PI / 2;
@@ -259,20 +243,13 @@ export type StageProps = {
   active: boolean;
   swapHands: boolean;
   showSkeleton: boolean;
-  /** Ratio along wrist -> MCP cluster center for nutPoint & bridgePoint (0.0–1.0, default 0.40). */
   palmOffsetRatio?: number;
-  /** Perpendicular neck offset multiplier (× STRING_SPACING_PX, -3.0–3.0, default 0.8). */
   neckPerpOffset?: number;
-  /** Null until first recognizable fret shape auto-detects and stores in localStorage. */
   handedness: Handedness | null;
   onHandedness: (handedness: Handedness) => void;
-  /** Optional short-lived chord preview (e.g. Settings → Sound check → Strum). */
   previewChord?: PreviewChord;
-  /** Increment to trigger the 3-second median recalibration countdown. */
   recalibrate: number;
-  /** Emits the full pixel-space ConfirmedChord object (Section A), or null when silent/muted. */
   onChord: (chord: ConfirmedChord | null, specialGesture?: "mute" | null) => void;
-  /** Optional song-mode chord matcher listener (Prompt 7 hook). */
   onSongChordMatch?: (chord: ConfirmedChord | null) => void;
   onRoles: (fret: Side | null, strum: Side | null) => void;
   onStrum: (chordName: string | null, stroke: Stroke, intensity: number) => void;
@@ -292,7 +269,7 @@ type GuitarState = {
 type CalibrationUI = {
   active: boolean;
   secondsLeft: number;
-  progress: number; // 0..1
+  progress: number;
   samples: number;
   waitingForHands: boolean;
   canCancel: boolean;
@@ -338,11 +315,11 @@ type Sample = { c: Contact; dx: number; dy: number; dt: number; gx: number; gy: 
 
 type StringState = {
   active: boolean;
-  amplitude: number; // local G pixels
-  decayRate: number; // seconds
-  frequency: number; // Hz (visual oscillation)
-  phase: number;     // radians
-  startTime: number; // performance.now()
+  amplitude: number;
+  decayRate: number;
+  frequency: number;
+  phase: number;
+  startTime: number;
 };
 
 function createIdleStrings(): StringState[] {
@@ -378,577 +355,562 @@ function saveScale(scale: number): void {
   }
 }
 
-/**
- * Traces the asymmetric SG / Les Paul hybrid silhouette in exact `GUITAR_CONSTANTS`
- * pixel dimensions scaled by `rs`:
- *   neck join x = 451, tail end x = 820 (TOTAL_LENGTH_PX),
- *   widest bouts y = -148..+148 (BODY_MAX_WIDTH_PX = 296, aspect ratio 820/296 ≈ 2.77).
- */
-function traceBodyOuter(ctx: CanvasRenderingContext2D, rs: number) {
-  const s = (v: number) => v * rs;
+function paintPalmGlowOffscreen(glowCanvas: HTMLCanvasElement, radius: number) {
+  const size = Math.max(4, Math.ceil(radius * 2));
+  glowCanvas.width = size;
+  glowCanvas.height = size;
+  const ctx = glowCanvas.getContext("2d")!;
+  const half = size * 0.5;
+  ctx.clearRect(0, 0, size, size);
+  const glow = ctx.createRadialGradient(half, half, radius * 0.08, half, half, radius);
+  glow.addColorStop(0, "rgba(255, 179, 0, 0.44)");
+  glow.addColorStop(0.55, "rgba(255, 179, 0, 0.16)");
+  glow.addColorStop(1, "rgba(255, 179, 0, 0)");
+  ctx.fillStyle = glow;
   ctx.beginPath();
-  ctx.moveTo(s(446), s(-22));
-  ctx.bezierCurveTo(s(452), s(-58), s(426), s(-58), s(402), s(-88));
-  ctx.bezierCurveTo(s(420), s(-118), s(458), s(-132), s(494), s(-123));
-  ctx.bezierCurveTo(s(524), s(-115), s(532), s(-86), s(554), s(-84));
-  ctx.bezierCurveTo(s(594), s(-81), s(624), s(-148), s(684), s(-148));
-  ctx.bezierCurveTo(s(752), s(-148), s(812), s(-102), s(820), s(2));
-  ctx.bezierCurveTo(s(826), s(106), s(756), s(148), s(674), s(148));
-  ctx.bezierCurveTo(s(616), s(148), s(586), s(88), s(548), s(86));
-  ctx.bezierCurveTo(s(516), s(84), s(468), s(120), s(426), s(86));
-  ctx.bezierCurveTo(s(450), s(58), s(462), s(56), s(454), s(22));
-  ctx.closePath();
+  ctx.arc(half, half, radius, 0, Math.PI * 2);
+  ctx.fill();
 }
 
-function traceBodyBevel(ctx: CanvasRenderingContext2D, rs: number) {
-  const s = (v: number) => v * rs;
-  ctx.beginPath();
-  ctx.moveTo(s(456), s(-19));
-  ctx.bezierCurveTo(s(460), s(-49), s(438), s(-52), s(420), s(-82));
-  ctx.bezierCurveTo(s(436), s(-104), s(466), s(-114), s(496), s(-107));
-  ctx.bezierCurveTo(s(524), s(-100), s(536), s(-72), s(558), s(-70));
-  ctx.bezierCurveTo(s(598), s(-68), s(630), s(-131), s(684), s(-131));
-  ctx.bezierCurveTo(s(742), s(-131), s(796), s(-89), s(803), s(2));
-  ctx.bezierCurveTo(s(809), s(93), s(746), s(131), s(674), s(131));
-  ctx.bezierCurveTo(s(622), s(131), s(592), s(74), s(552), s(72));
-  ctx.bezierCurveTo(s(520), s(70), s(476), s(101), s(444), s(80));
-  ctx.bezierCurveTo(s(462), s(56), s(468), s(50), s(462), s(19));
-  ctx.closePath();
+// ── Procedural Studio Environment & Rosewood Grain for Crisp 3D PBR Reflections ──
+function createStudioEnvTexture(renderer: THREE.WebGLRenderer): THREE.Texture {
+  const envCanvas = document.createElement("canvas");
+  envCanvas.width = 512;
+  envCanvas.height = 256;
+  const ctx = envCanvas.getContext("2d")!;
+
+  // Rich studio gradient backdrop so metals & clearcoat never reflect pure black
+  const bg = ctx.createLinearGradient(0, 0, 0, 256);
+  bg.addColorStop(0, "#505a6e");
+  bg.addColorStop(0.45, "#2b303d");
+  bg.addColorStop(0.75, "#1b1e26");
+  bg.addColorStop(1, "#353b4a");
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, 512, 256);
+
+  // Overhead studio softbox panels (creates crisp metallic & clearcoat highlights)
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(60, 18, 160, 44);
+  ctx.fillRect(290, 22, 150, 38);
+
+  // Warm side rim softbox
+  const warm = ctx.createLinearGradient(0, 80, 0, 180);
+  warm.addColorStop(0, "rgba(255, 226, 188, 0.9)");
+  warm.addColorStop(1, "rgba(255, 195, 130, 0.15)");
+  ctx.fillStyle = warm;
+  ctx.fillRect(18, 86, 68, 92);
+
+  // Cool blue-white rim highlight
+  const cool = ctx.createLinearGradient(0, 70, 0, 190);
+  cool.addColorStop(0, "rgba(180, 215, 255, 0.95)");
+  cool.addColorStop(1, "rgba(120, 170, 240, 0.2)");
+  ctx.fillStyle = cool;
+  ctx.fillRect(410, 76, 82, 105);
+
+  const tex = new THREE.CanvasTexture(envCanvas);
+  tex.mapping = THREE.EquirectangularReflectionMapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  pmrem.compileEquirectangularShader();
+  const rt = pmrem.fromEquirectangular(tex);
+  tex.dispose();
+  pmrem.dispose();
+  return rt.texture;
 }
 
-function tracePickguard(ctx: CanvasRenderingContext2D, rs: number) {
-  const s = (v: number) => v * rs;
-  ctx.beginPath();
-  ctx.moveTo(s(454), s(20));
-  ctx.bezierCurveTo(s(456), s(42), s(448), s(58), s(442), s(70));
-  ctx.bezierCurveTo(s(472), s(86), s(510), s(66), s(548), s(68));
-  ctx.bezierCurveTo(s(574), s(70), s(590), s(74), s(596), s(54));
-  ctx.lineTo(s(596), s(33));
-  ctx.lineTo(s(460), s(33));
-  ctx.lineTo(s(460), s(-33));
-  ctx.lineTo(s(520), s(-33));
-  ctx.bezierCurveTo(s(514), s(-54), s(494), s(-70), s(466), s(-66));
-  ctx.bezierCurveTo(s(452), s(-64), s(450), s(-44), s(454), s(-20));
-  ctx.closePath();
+function createRosewoodTexture(): THREE.CanvasTexture {
+  const c = document.createElement("canvas");
+  c.width = 256;
+  c.height = 512;
+  const ctx = c.getContext("2d")!;
+  ctx.fillStyle = "#36201c";
+  ctx.fillRect(0, 0, 256, 512);
+  for (let x = 0; x < 256; x += 2) {
+    const n = Math.sin(x * 0.23) * 0.5 + Math.cos(x * 0.61) * 0.5;
+    ctx.fillStyle = n > 0 ? "rgba(22, 11, 10, 0.28)" : "rgba(86, 52, 44, 0.16)";
+    ctx.fillRect(x, 0, 2, 512);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  return tex;
 }
 
-function traceHeadstockOuter(ctx: CanvasRenderingContext2D, rs: number) {
-  const s = (v: number) => v * rs;
-  ctx.beginPath();
-  ctx.moveTo(0, s(-18));
-  ctx.lineTo(s(-22), s(-27));
-  ctx.lineTo(s(-124), s(-40));
-  ctx.lineTo(s(-148), s(-28)); // exact -HEADSTOCK_LENGTH_PX
-  ctx.lineTo(s(-133), s(-8));
-  ctx.lineTo(s(-143), 0);
-  ctx.lineTo(s(-133), s(8));
-  ctx.lineTo(s(-148), s(28));
-  ctx.lineTo(s(-124), s(40));
-  ctx.lineTo(s(-22), s(27));
-  ctx.lineTo(0, s(18));
-  ctx.closePath();
-}
+// ── 3D Guitar Scene Controller (True PerspectiveCamera + PBR Studio Lighting) ──
+type String3DMesh = {
+  headMesh: THREE.Mesh;
+  neckMesh: THREE.Mesh;
+  ghostMesh: THREE.Mesh;
+  tailMesh: THREE.Mesh;
+  mat: THREE.MeshStandardMaterial;
+  ghostMat: THREE.MeshBasicMaterial;
+  baseGeo: THREE.BufferGeometry;
+  basePos: Float32Array;
+  ghostGeo: THREE.BufferGeometry;
+};
 
-function traceHeadstockBevel(ctx: CanvasRenderingContext2D, rs: number) {
-  const s = (v: number) => v * rs;
-  ctx.beginPath();
-  ctx.moveTo(s(-6), s(-15.5));
-  ctx.lineTo(s(-24), s(-23));
-  ctx.lineTo(s(-119), s(-35));
-  ctx.lineTo(s(-139), s(-24.5));
-  ctx.lineTo(s(-126), s(-8));
-  ctx.lineTo(s(-134), 0);
-  ctx.lineTo(s(-126), s(8));
-  ctx.lineTo(s(-139), s(24.5));
-  ctx.lineTo(s(-119), s(35));
-  ctx.lineTo(s(-24), s(23));
-  ctx.lineTo(s(-6), s(15.5));
-  ctx.closePath();
-}
+type Guitar3DScene = {
+  renderer: THREE.WebGLRenderer;
+  scene: THREE.Scene;
+  camera: THREE.PerspectiveCamera;
+  rootGroup: THREE.Group;
+  tiltGroup: THREE.Group;
+  modelReady: boolean;
+  strings3D: String3DMesh[];
+  disposed: boolean;
+  syncSize: (w: number, h: number, dpr: number) => void;
+  updateAndRender: (
+    origin: Pt,
+    drawAngle: number,
+    scale: number,
+    geom: RuntimeGeometry,
+    strings: StringState[],
+    now: number,
+    isPalmMuted: boolean,
+    viewH: number,
+  ) => boolean;
+  dispose: () => void;
+};
 
-function makeChromeGrad(ctx: CanvasRenderingContext2D, y0: number, y1: number) {
-  const g = ctx.createLinearGradient(0, y0, 0, y1);
-  g.addColorStop(0, "#656b77");
-  g.addColorStop(0.22, "#e5ebf3");
-  g.addColorStop(0.48, "#858d9b");
-  g.addColorStop(0.76, "#d2dae4");
-  g.addColorStop(1, "#4c525d");
-  return g;
-}
+function createGuitar3DScene(canvas3D: HTMLCanvasElement): Guitar3DScene {
+  const renderer = new THREE.WebGLRenderer({
+    canvas: canvas3D,
+    alpha: true,
+    antialias: true,
+    powerPreference: "high-performance",
+  });
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.28;
+  renderer.setClearColor(0x000000, 0);
 
-/**
- * SECTION 7: Draws the complete static SG / Les Paul hybrid guitar once onto an
- * offscreen canvas at scale = 1 using frozen `G` pixel constants.
- * NEVER called during hand movement — only on startup, calibration, recalibration, or resize.
- */
-function paintStaticGuitarOffscreen(
-  offscreen: HTMLCanvasElement,
-  geom: RuntimeGeometry,
-  bakeRes: number,
-) {
-  const { rs, G, fretPositions, stringPixelY } = geom;
-  const s = (v: number) => v * rs;
+  const scene = new THREE.Scene();
+  const envTex = createStudioEnvTexture(renderer);
+  const rosewoodTex = createRosewoodTexture();
+  scene.environment = envTex;
 
-  const pad = s(36);
-  const minX = -G.HEADSTOCK_LENGTH_PX - s(10) - pad;
-  const maxX = G.TOTAL_LENGTH_PX + s(12) + pad;
-  const maxY = G.BODY_MAX_WIDTH_PX * 0.5 + s(10) + pad;
-  const minY = -maxY;
-  const offW = maxX - minX;
-  const offH = maxY - minY;
+  // True 3D PerspectiveCamera calibrated so z = 0 matches screen pixels 1:1
+  const fovDeg = 32;
+  const camera = new THREE.PerspectiveCamera(fovDeg, 16 / 9, 20, 5000);
+  camera.position.set(640, 360, 1200);
+  camera.lookAt(640, 360, 0);
 
-  offscreen.width = Math.max(1, Math.ceil(offW * bakeRes));
-  offscreen.height = Math.max(1, Math.ceil(offH * bakeRes));
+  // Studio 3-point + rim lighting so carved body bevels, chrome & rosewood pop
+  const hemiLight = new THREE.HemisphereLight(0xf4f8ff, 0x262936, 1.45);
+  scene.add(hemiLight);
 
-  const ctx = offscreen.getContext("2d")!;
-  ctx.setTransform(bakeRes, 0, 0, bakeRes, -minX * bakeRes, -minY * bakeRes);
-  ctx.clearRect(minX, minY, offW, offH);
-  ctx.lineJoin = "round";
-  ctx.lineCap = "round";
+  const keyLight = new THREE.DirectionalLight(0xffffff, 2.4);
+  keyLight.position.set(-240, 460, 880);
+  scene.add(keyLight);
 
-  const neckHalfW = (gx: number) => {
-    const t = clamp(gx / G.NECK_LENGTH_PX, 0, 1);
-    return (G.NUT_WIDTH_PX + (G.BODY_JOIN_WIDTH_PX - G.NUT_WIDTH_PX) * t) * 0.5;
+  const rimLight = new THREE.DirectionalLight(0x9ec5ff, 1.55);
+  rimLight.position.set(520, -340, 560);
+  scene.add(rimLight);
+
+  const fillLight = new THREE.DirectionalLight(0xffe4c4, 0.95);
+  fillLight.position.set(180, 260, 480);
+  scene.add(fillLight);
+
+  const rootGroup = new THREE.Group();
+  const tiltGroup = new THREE.Group();
+  rootGroup.add(tiltGroup);
+  scene.add(rootGroup);
+
+  const strings3D: String3DMesh[] = [];
+  const stringGroup = new THREE.Group();
+  tiltGroup.add(stringGroup);
+
+  // Build 6 dynamic 3D vibrating metallic strings + high-speed motion-blur ghost strings
+  const baseGeom1280 = buildRuntimeGeometry(1);
+  const segs = 40;
+  const stringZ = GLB_STRING_Z * GLB_UNIT_TO_REF_PX;
+
+  for (let i = 0; i < STRINGS; i++) {
+    // Convert screen-down Y to Three.js +Y-up space (-stringPixelY)
+    const syWorld = -baseGeom1280.stringPixelY[i];
+    const tuner = REF_TUNER_POSTS[i];
+    const tunerYWorld = -tuner.y;
+    const isWound = i < 3;
+    const radius = isWound ? 1.18 - i * 0.14 : 0.68 - (i - 3) * 0.08;
+
+    const mat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(isWound ? 0xd8cfc2 : 0xe8edf7),
+      metalness: 0.92,
+      roughness: isWound ? 0.28 : 0.16,
+      envMapIntensity: 1.5,
+      emissive: new THREE.Color(0xffb84d),
+      emissiveIntensity: 0,
+    });
+
+    const ghostMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(0xfff1d6),
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+    });
+
+    const headCurve = new THREE.LineCurve3(
+      new THREE.Vector3(tuner.x, tunerYWorld, stringZ * 0.88),
+      new THREE.Vector3(0, syWorld, stringZ),
+    );
+    const headGeo = new THREE.TubeGeometry(headCurve, 2, radius * 0.9, 6, false);
+    const headMesh = new THREE.Mesh(headGeo, mat);
+
+    const neckCurve = new THREE.LineCurve3(
+      new THREE.Vector3(0, syWorld, stringZ),
+      new THREE.Vector3(REF_BRIDGE_X, syWorld, stringZ),
+    );
+    const baseGeo = new THREE.TubeGeometry(neckCurve, segs, radius, 8, false);
+    const posAttr = baseGeo.attributes.position as THREE.BufferAttribute;
+    const basePos = new Float32Array(posAttr.array.length);
+    basePos.set(posAttr.array);
+    const neckMesh = new THREE.Mesh(baseGeo, mat);
+
+    // Opposite-phase motion-blur ghost tube (gives authentic physical vibrating string shimmer!)
+    const ghostGeo = new THREE.TubeGeometry(neckCurve, segs, radius * 1.45, 6, false);
+    const ghostMesh = new THREE.Mesh(ghostGeo, ghostMat);
+
+    const tailCurve = new THREE.LineCurve3(
+      new THREE.Vector3(REF_BRIDGE_X, syWorld, stringZ),
+      new THREE.Vector3(REF_TAILPIECE_X, syWorld, stringZ * 0.92),
+    );
+    const tailGeo = new THREE.TubeGeometry(tailCurve, 2, radius * 0.9, 6, false);
+    const tailMesh = new THREE.Mesh(tailGeo, mat);
+
+    stringGroup.add(headMesh, neckMesh, ghostMesh, tailMesh);
+    strings3D.push({ headMesh, neckMesh, ghostMesh, tailMesh, mat, ghostMat, baseGeo, basePos, ghostGeo });
+  }
+
+  const state: Guitar3DScene = {
+    renderer,
+    scene,
+    camera,
+    rootGroup,
+    tiltGroup,
+    modelReady: false,
+    strings3D,
+    disposed: false,
+    syncSize(w: number, h: number, dpr: number) {
+      if (w <= 0 || h <= 0) return;
+      renderer.setPixelRatio(Math.min(2, dpr));
+      renderer.setSize(w, h, false);
+      const fovRad = (fovDeg * Math.PI) / 180;
+      const camZ = h / (2 * Math.tan(fovRad / 2));
+      camera.aspect = w / h;
+      camera.position.set(w * 0.5, h * 0.5, camZ);
+      camera.lookAt(w * 0.5, h * 0.5, 0);
+      camera.updateProjectionMatrix();
+    },
+    updateAndRender(origin, drawAngle, scale, geom, strings, now, isPalmMuted, viewH) {
+      if (!state.modelReady) return false;
+
+      const totalScale = scale * geom.rs;
+      // Convert 2D canvas origin (Y-down) to Three.js world (Y-up)
+      rootGroup.position.set(origin.x, viewH - origin.y, 0);
+      rootGroup.rotation.z = -drawAngle;
+      rootGroup.scale.set(totalScale, totalScale, totalScale);
+
+      // Rich 3D perspective tilt so carved body contours, fret wires & bridge depth pop
+      const flipped = Math.cos(drawAngle) < 0;
+      const targetTiltX = (flipped ? -0.22 : 0.22) + (isPalmMuted ? 0.05 : 0);
+      const targetTiltY = -Math.sin(drawAngle) * 0.24 - 0.08;
+      tiltGroup.rotation.x = lerp(tiltGroup.rotation.x, targetTiltX, 0.14);
+      tiltGroup.rotation.y = lerp(tiltGroup.rotation.y, targetTiltY, 0.14);
+      tiltGroup.position.set(-GUITAR_CONSTANTS.NECK_LENGTH_PX * 0.5, 0, 0);
+
+      let anyActive = false;
+      for (let i = 0; i < STRINGS; i++) {
+        const st = strings[i];
+        const s3d = strings3D[i];
+        const posAttr = s3d.baseGeo.attributes.position as THREE.BufferAttribute;
+        const arr = posAttr.array as Float32Array;
+        const ghostPosAttr = s3d.ghostGeo.attributes.position as THREE.BufferAttribute;
+        const ghostArr = ghostPosAttr.array as Float32Array;
+        const base = s3d.basePos;
+
+        let currentAmp = 0;
+        let elapsed = 0;
+        if (st.active) {
+          elapsed = Math.max(0, (now - st.startTime) / 1000);
+          currentAmp = st.amplitude * Math.exp(-elapsed / st.decayRate);
+          if (currentAmp * scale < AMPLITUDE_STOP_PX) {
+            st.active = false;
+            st.amplitude = 0;
+            currentAmp = 0;
+          } else {
+            anyActive = true;
+          }
+        }
+
+        if (st.active && currentAmp > 0) {
+          const ampRef = currentAmp / Math.max(0.25, geom.rs);
+          const omega = 2 * Math.PI * st.frequency * elapsed + st.phase;
+          const wave = ampRef * Math.sin(omega);
+          const wave2 = ampRef * 0.35 * Math.sin(omega * 2.0 + 0.7);
+          const energy = clamp(1 - elapsed / st.decayRate, 0, 1);
+
+          // Realistic metallic glint + subtle warm vibration shimmer (not a neon block)
+          s3d.mat.emissiveIntensity = energy * 0.42;
+          s3d.ghostMat.opacity = energy * 0.34;
+
+          for (let v = 0; v < arr.length; v += 3) {
+            const vx = base[v];
+            const u = clamp(vx / REF_BRIDGE_X, 0, 1);
+            const env = Math.sin(Math.PI * u); // anchored at nut (0) and bridge (REF_BRIDGE_X)
+            const dispY = (wave + wave2) * env;
+            const dispZ = Math.abs(wave) * 0.45 * env;
+
+            arr[v] = vx;
+            arr[v + 1] = base[v + 1] + dispY;
+            arr[v + 2] = base[v + 2] + dispZ;
+
+            // Opposite-phase ghost envelope for authentic physical string vibration blur
+            ghostArr[v] = vx;
+            ghostArr[v + 1] = base[v + 1] - dispY * 0.85;
+            ghostArr[v + 2] = base[v + 2] + dispZ * 0.6;
+          }
+          posAttr.needsUpdate = true;
+          ghostPosAttr.needsUpdate = true;
+        } else if (s3d.mat.emissiveIntensity > 0.001 || s3d.ghostMat.opacity > 0.001) {
+          s3d.mat.emissiveIntensity = 0;
+          s3d.ghostMat.opacity = 0;
+          arr.set(base);
+          ghostArr.set(base);
+          posAttr.needsUpdate = true;
+          ghostPosAttr.needsUpdate = true;
+        }
+      }
+
+      renderer.render(scene, camera);
+      return anyActive;
+    },
+    dispose() {
+      state.disposed = true;
+      for (const s3d of strings3D) {
+        s3d.headMesh.geometry.dispose();
+        s3d.neckMesh.geometry.dispose();
+        s3d.ghostMesh.geometry.dispose();
+        s3d.tailMesh.geometry.dispose();
+        s3d.mat.dispose();
+        s3d.ghostMat.dispose();
+      }
+      envTex.dispose();
+      rosewoodTex.dispose();
+      renderer.dispose();
+    },
   };
 
-  // ── 1. #guitar-body (with pre-baked drop shadow for zero per-frame blur cost) ─
-  ctx.save();
-  ctx.shadowColor = "rgba(0, 0, 0, 0.58)";
-  ctx.shadowBlur = s(22);
-  ctx.shadowOffsetY = s(10);
-  const bodyFill = ctx.createRadialGradient(s(610), s(-14), s(16), s(625), 0, s(265));
-  bodyFill.addColorStop(0, "rgba(66, 26, 44, 0.92)");
-  bodyFill.addColorStop(0.48, "rgba(31, 19, 29, 0.90)");
-  bodyFill.addColorStop(0.84, "rgba(16, 16, 22, 0.92)");
-  bodyFill.addColorStop(1, "rgba(9, 9, 13, 0.95)");
-  traceBodyOuter(ctx, rs);
-  ctx.fillStyle = bodyFill;
-  ctx.fill();
-  ctx.restore();
+  // Load /models/guitar.glb asynchronously with upgraded clearcoat & metallic PBR materials
+  const loader = new GLTFLoader();
+  loader.load(
+    GUITAR_GLB_URL,
+    (gltf) => {
+      if (state.disposed) return;
+      const model = gltf.scene;
 
-  traceBodyOuter(ctx, rs);
-  ctx.strokeStyle = "rgba(222, 228, 240, 0.36)";
-  ctx.lineWidth = s(2.0);
-  ctx.stroke();
+      const bodyMat = new THREE.MeshPhysicalMaterial({
+        color: new THREE.Color(0x282c38),
+        metalness: 0.36,
+        roughness: 0.30,
+        clearcoat: 0.92,
+        clearcoatRoughness: 0.14,
+        envMapIntensity: 1.55,
+      });
 
-  // Carved bevel + satin sheen
-  const sheen = ctx.createLinearGradient(s(410), s(-140), s(810), s(140));
-  sheen.addColorStop(0, "rgba(255, 255, 255, 0.20)");
-  sheen.addColorStop(0.38, "rgba(255, 255, 255, 0.02)");
-  sheen.addColorStop(0.72, "rgba(216, 228, 245, 0.06)");
-  sheen.addColorStop(1, "rgba(255, 255, 255, 0.16)");
-  traceBodyBevel(ctx, rs);
-  ctx.fillStyle = sheen;
-  ctx.fill();
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
-  ctx.lineWidth = s(1.1);
-  ctx.stroke();
+      const fretboardMat = new THREE.MeshStandardMaterial({
+        map: rosewoodTex,
+        color: new THREE.Color(0x8a645a),
+        roughness: 0.52,
+        metalness: 0.06,
+        envMapIntensity: 0.95,
+      });
 
-  // Horn chamfer ridges
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.24)";
-  ctx.lineWidth = s(1.2);
-  ctx.beginPath();
-  ctx.moveTo(s(402), s(-88)); ctx.lineTo(s(420), s(-82));
-  ctx.moveTo(s(426), s(86)); ctx.lineTo(s(444), s(80));
-  ctx.stroke();
+      const chromeMat = new THREE.MeshStandardMaterial({
+        color: new THREE.Color(0xe6ecf5),
+        metalness: 0.94,
+        roughness: 0.16,
+        envMapIntensity: 1.75,
+      });
 
-  // Dark smoked batwing-hybrid pickguard
-  tracePickguard(ctx, rs);
-  ctx.fillStyle = "rgba(9, 10, 14, 0.56)";
-  ctx.fill();
-  ctx.strokeStyle = "rgba(220, 226, 238, 0.18)";
-  ctx.lineWidth = s(1.0);
-  ctx.stroke();
+      const pickupMat = new THREE.MeshStandardMaterial({
+        color: new THREE.Color(0x161820),
+        metalness: 0.25,
+        roughness: 0.44,
+        envMapIntensity: 1.1,
+      });
 
-  // Strap pins
-  ctx.fillStyle = makeChromeGrad(ctx, s(-5), s(9));
-  ctx.beginPath();
-  ctx.roundRect(s(819), s(-3), s(7), s(10), s(2));
-  ctx.fill();
-  ctx.beginPath();
-  ctx.arc(s(402), s(-88), s(2.8), 0, Math.PI * 2);
-  ctx.fill();
+      const pearlMat = new THREE.MeshStandardMaterial({
+        color: new THREE.Color(0xf6f3ec),
+        metalness: 0.12,
+        roughness: 0.22,
+        envMapIntensity: 1.25,
+      });
 
-  // 4 knurled speed knobs (2 Vol, 2 Tone)
-  for (const [kx, ky] of REF_KNOBS) {
-    const x = s(kx), y = s(ky);
-    ctx.fillStyle = "rgba(0, 0, 0, 0.45)";
-    ctx.beginPath();
-    ctx.arc(x, y + s(1.2), s(12), 0, Math.PI * 2);
-    ctx.fill();
+      const neckWoodMat = new THREE.MeshStandardMaterial({
+        map: rosewoodTex,
+        color: new THREE.Color(0x523932),
+        roughness: 0.42,
+        metalness: 0.08,
+        envMapIntensity: 1.1,
+      });
 
-    const kg = ctx.createRadialGradient(x - s(2.5), y - s(2.5), s(1), x, y, s(10.5));
-    kg.addColorStop(0, "#4f5563");
-    kg.addColorStop(0.55, "#191b22");
-    kg.addColorStop(1, "#090a0d");
-    ctx.fillStyle = kg;
-    ctx.strokeStyle = "rgba(215, 222, 235, 0.38)";
-    ctx.lineWidth = s(1.1);
-    ctx.beginPath();
-    ctx.arc(x, y, s(10), 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
+      model.traverse((obj) => {
+        if (!(obj instanceof THREE.Mesh)) return;
+        const nameLower = obj.name.toLowerCase();
+        // Hide static GLB strings — replaced by our 6 real-time vibrating 3D strings
+        if (nameLower.startsWith("string 0")) {
+          obj.visible = false;
+          return;
+        }
+        const origMat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
+        const matName = origMat?.name ?? "";
 
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.18)";
-    ctx.lineWidth = s(0.8);
-    ctx.beginPath();
-    ctx.arc(x, y, s(5.2), 0, Math.PI * 2);
-    ctx.stroke();
+        if (nameLower.includes("fingerboard") && !nameLower.includes("marker")) {
+          obj.material = fretboardMat;
+        } else if (matName === "red") {
+          obj.material = bodyMat;
+        } else if (matName === "steel") {
+          obj.material = chromeMat;
+        } else if (matName === "music_ivory") {
+          obj.material = pearlMat;
+        } else if (matName === "music_walnut") {
+          obj.material = neckWoodMat;
+        } else if (matName === "black") {
+          obj.material = pickupMat;
+        }
+      });
 
-    ctx.strokeStyle = "#d5dde8";
-    ctx.lineWidth = s(1.1);
-    ctx.beginPath();
-    ctx.moveTo(x, y - s(5.2));
-    ctx.lineTo(x, y - s(9.2));
-    ctx.stroke();
+      // Align GLB (+Y = headstock, +Z = front) into Three.js world space (+Y up, +Z toward viewer)
+      const glbHolder = new THREE.Group();
+      glbHolder.rotation.set(0, 0, Math.PI / 2);
+      glbHolder.scale.set(GLB_UNIT_TO_REF_PX, GLB_UNIT_TO_REF_PX, GLB_UNIT_TO_REF_PX);
+      glbHolder.position.set(GLB_NUT_Y * GLB_UNIT_TO_REF_PX, 0, 0);
+      glbHolder.add(model);
+
+      tiltGroup.add(glbHolder);
+      state.modelReady = true;
+    },
+    undefined,
+    () => {
+      state.modelReady = false;
+    },
+  );
+
+  return state;
+}
+
+// ── Real-Time Foreground Hand Masking (Strumming Hand + Fretting Fingertips Over Guitar) ──
+function traceHandCapsule(
+  ctx: CanvasRenderingContext2D,
+  lm: Pt[],
+  indices: readonly number[],
+  baseRadius: number,
+) {
+  for (let i = 0; i < indices.length - 1; i++) {
+    const a = lm[indices[i]];
+    const b = lm[indices[i + 1]];
+    if (!a || !b) continue;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 0.5) continue;
+    const nx = -dy / len;
+    const ny = dx / len;
+    const rA = baseRadius * (1 - i * 0.08);
+    const rB = baseRadius * (1 - (i + 1) * 0.08);
+    const ang = Math.atan2(dy, dx);
+
+    ctx.moveTo(a.x + nx * rA, a.y + ny * rA);
+    ctx.lineTo(b.x + nx * rB, b.y + ny * rB);
+    ctx.arc(b.x, b.y, rB, ang + Math.PI / 2, ang - Math.PI / 2, true);
+    ctx.lineTo(a.x - nx * rA, a.y - ny * rA);
+    ctx.arc(a.x, a.y, rA, ang - Math.PI / 2, ang + Math.PI / 2, true);
+    ctx.closePath();
   }
+}
 
-  // 3-way pickup toggle switch
-  {
-    const tx = s(748), ty = s(60);
-    ctx.fillStyle = "#111218";
-    ctx.strokeStyle = "rgba(220, 226, 238, 0.42)";
-    ctx.lineWidth = s(1.0);
-    ctx.beginPath();
-    ctx.arc(tx, ty, s(10.5), 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = makeChromeGrad(ctx, ty - s(5.5), ty + s(5.5));
-    ctx.beginPath();
-    ctx.arc(tx, ty, s(5.2), 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = "#dce2eb";
-    ctx.beginPath();
-    ctx.arc(tx - s(2.2), ty - s(2.2), s(2.9), 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  // Output jack plate
-  {
-    const jx = s(766), jy = s(96);
-    ctx.fillStyle = makeChromeGrad(ctx, jy - s(6.5), jy + s(6.5));
-    ctx.beginPath();
-    ctx.arc(jx, jy, s(6.8), 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = "#090a0d";
-    ctx.beginPath();
-    ctx.arc(jx, jy, s(3.4), 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  // ── 2. #guitar-headstock (3+3 beveled headstock & tuning machines) ───────────
-  for (const tp of REF_TUNER_POSTS) {
-    const isTop = tp.buttonY < 0;
-    const x = s(tp.x);
-    const by = s(tp.buttonY);
-    const cg = makeChromeGrad(ctx, by - s(6), by + s(6));
-    ctx.fillStyle = cg;
-    ctx.fillRect(x - s(2.4), isTop ? by + s(2) : by - s(16), s(4.8), s(14));
-    ctx.beginPath();
-    ctx.roundRect(x - s(8.5), by - s(4.5), s(17), s(9), s(3.2));
-    ctx.fill();
-    ctx.strokeStyle = "rgba(12, 14, 18, 0.65)";
-    ctx.lineWidth = s(0.8);
-    ctx.stroke();
-  }
-
-  ctx.save();
-  ctx.shadowColor = "rgba(0, 0, 0, 0.52)";
-  ctx.shadowBlur = s(14);
-  ctx.shadowOffsetY = s(6);
-  const hsGrad = ctx.createLinearGradient(s(-148), s(-40), 0, s(40));
-  hsGrad.addColorStop(0, "rgba(24, 25, 34, 0.95)");
-  hsGrad.addColorStop(0.52, "rgba(14, 15, 21, 0.94)");
-  hsGrad.addColorStop(1, "rgba(34, 25, 36, 0.94)");
-  traceHeadstockOuter(ctx, rs);
-  ctx.fillStyle = hsGrad;
-  ctx.fill();
-  ctx.restore();
-
-  traceHeadstockOuter(ctx, rs);
-  ctx.strokeStyle = "rgba(220, 224, 236, 0.36)";
-  ctx.lineWidth = s(1.7);
-  ctx.stroke();
-
-  traceHeadstockBevel(ctx, rs);
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.12)";
-  ctx.lineWidth = s(0.95);
-  ctx.stroke();
-
-  // Bell truss-rod cover
+function buildForegroundHandsPath(
+  ctx: CanvasRenderingContext2D,
+  strumLm: Pt[] | undefined,
+  strumScale: number,
+  fretLm: Pt[] | undefined,
+  fretScale: number,
+) {
   ctx.beginPath();
-  ctx.moveTo(s(-5), s(-10));
-  ctx.bezierCurveTo(s(-14), s(-10), s(-26), s(-6), s(-36), 0);
-  ctx.bezierCurveTo(s(-26), s(6), s(-14), s(10), s(-5), s(10));
-  ctx.closePath();
-  ctx.fillStyle = "#0b0c10";
-  ctx.fill();
-  ctx.strokeStyle = "rgba(225, 230, 240, 0.32)";
-  ctx.lineWidth = s(0.8);
-  ctx.stroke();
 
-  // Pearloid split-diamond crest
-  const pearl = ctx.createLinearGradient(s(-110), s(-10), s(-70), s(10));
-  pearl.addColorStop(0, "rgba(245, 248, 252, 0.88)");
-  pearl.addColorStop(0.55, "rgba(199, 208, 223, 0.72)");
-  pearl.addColorStop(1, "rgba(238, 242, 248, 0.85)");
-  ctx.beginPath();
-  ctx.moveTo(s(-106), 0);
-  ctx.lineTo(s(-87), s(-9.5));
-  ctx.lineTo(s(-68), 0);
-  ctx.lineTo(s(-87), s(9.5));
-  ctx.closePath();
-  ctx.fillStyle = pearl;
-  ctx.fill();
-  ctx.beginPath();
-  ctx.moveTo(s(-94), 0);
-  ctx.lineTo(s(-87), s(-4));
-  ctx.lineTo(s(-80), 0);
-  ctx.lineTo(s(-87), s(4));
-  ctx.closePath();
-  ctx.fillStyle = "#10121a";
-  ctx.fill();
+  // 1) Strumming hand: ENTIRE hand + fingers + forearm cuff sits IN FRONT of guitar body & strings
+  if (strumLm && strumLm.length >= 21) {
+    const rFinger = Math.max(7, strumScale * 0.115);
+    const rThumb = Math.max(8, strumScale * 0.135);
+    const rWrist = Math.max(18, strumScale * 0.28);
 
-  // Headstock tuning posts
-  for (const tp of REF_TUNER_POSTS) {
-    const px = s(tp.x), py = s(tp.y);
-    ctx.fillStyle = makeChromeGrad(ctx, py - s(4.8), py + s(4.8));
-    ctx.strokeStyle = "#0d0e14";
-    ctx.lineWidth = s(0.8);
-    ctx.beginPath();
-    ctx.arc(px, py, s(4.8), 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = "#1a1d26";
-    ctx.beginPath();
-    ctx.arc(px, py, s(1.9), 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  // ── 3. #guitar-neck (0 -> G.NECK_LENGTH_PX, NUT_WIDTH_PX -> BODY_JOIN_WIDTH_PX) ─
-  const hwNut = G.NUT_WIDTH_PX * 0.5;
-  const hwJoin = G.BODY_JOIN_WIDTH_PX * 0.5;
-  ctx.save();
-  ctx.shadowColor = "rgba(0, 0, 0, 0.45)";
-  ctx.shadowBlur = s(12);
-  ctx.shadowOffsetY = s(5);
-  const wood = ctx.createLinearGradient(0, -hwJoin, 0, hwJoin);
-  wood.addColorStop(0, "rgba(20, 17, 21, 0.94)");
-  wood.addColorStop(0.28, "rgba(38, 27, 25, 0.92)");
-  wood.addColorStop(0.5, "rgba(49, 34, 32, 0.92)");
-  wood.addColorStop(0.72, "rgba(36, 25, 24, 0.92)");
-  wood.addColorStop(1, "rgba(18, 16, 20, 0.95)");
-  ctx.beginPath();
-  ctx.moveTo(0, -hwNut);
-  ctx.lineTo(G.NECK_LENGTH_PX, -hwJoin);
-  ctx.lineTo(G.NECK_LENGTH_PX, hwJoin);
-  ctx.lineTo(0, hwNut);
-  ctx.closePath();
-  ctx.fillStyle = wood;
-  ctx.fill();
-  ctx.restore();
-
-  // Subtle wood grain streaks
-  ctx.lineWidth = s(1.6);
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.035)";
-  ctx.beginPath();
-  ctx.moveTo(0, -hwNut * 0.48); ctx.lineTo(G.NECK_LENGTH_PX, -hwJoin * 0.48);
-  ctx.moveTo(0, hwNut * 0.14); ctx.lineTo(G.NECK_LENGTH_PX, hwJoin * 0.14);
-  ctx.stroke();
-  ctx.strokeStyle = "rgba(0, 0, 0, 0.2)";
-  ctx.beginPath();
-  ctx.moveTo(0, hwNut * 0.56); ctx.lineTo(G.NECK_LENGTH_PX, hwJoin * 0.56);
-  ctx.stroke();
-
-  // Cream binding along top, bottom & body join
-  ctx.strokeStyle = "rgba(232, 226, 214, 0.58)";
-  ctx.lineWidth = s(1.9);
-  ctx.beginPath();
-  ctx.moveTo(0, -hwNut); ctx.lineTo(G.NECK_LENGTH_PX, -hwJoin);
-  ctx.moveTo(0, hwNut); ctx.lineTo(G.NECK_LENGTH_PX, hwJoin);
-  ctx.stroke();
-  ctx.strokeStyle = "rgba(232, 226, 214, 0.35)";
-  ctx.lineWidth = s(1.5);
-  ctx.beginPath();
-  ctx.moveTo(G.NECK_LENGTH_PX, -hwJoin); ctx.lineTo(G.NECK_LENGTH_PX, hwJoin);
-  ctx.stroke();
-
-  // Sculpted TUSQ / bone nut
-  const nutHalfH = Math.max(hwNut, G.TOTAL_STRING_SPREAD_PX * 0.5) + s(1.8);
-  const nutGrad = ctx.createLinearGradient(0, -nutHalfH, 0, nutHalfH);
-  nutGrad.addColorStop(0, "#d8d0be");
-  nutGrad.addColorStop(0.5, "#f8f4ea");
-  nutGrad.addColorStop(1, "#c7bea9");
-  ctx.fillStyle = nutGrad;
-  ctx.strokeStyle = "rgba(20, 18, 16, 0.6)";
-  ctx.lineWidth = s(0.7);
-  ctx.beginPath();
-  ctx.roundRect(s(-3.2), -nutHalfH, s(6.0), nutHalfH * 2, s(1.2));
-  ctx.fill();
-  ctx.stroke();
-
-  // ── 4. #guitar-frets (frozen fretPositions 1..24 + pearloid inlays) ─────────
-  for (let n = 1; n <= FRET_COUNT; n++) {
-    const x = fretPositions[n];
-    const hw = neckHalfW(x) - s(1.0);
-    const isMarker = MARKER_FRET_SET.has(n);
-    ctx.strokeStyle = isMarker ? "rgba(235, 240, 248, 0.62)" : "rgba(210, 216, 226, 0.35)";
-    ctx.lineWidth = isMarker ? s(1.65) : s(1.15);
-    ctx.beginPath();
-    ctx.moveTo(x, -hw);
-    ctx.lineTo(x, hw);
-    ctx.stroke();
-  }
-
-  // Single inlay dots: 3, 5, 7, 9, 15, 17, 19
-  for (const n of SINGLE_DOT_FRETS) {
-    const cx = (fretPositions[n - 1] + fretPositions[n]) * 0.5;
-    const r = s(n >= 15 ? 2.6 : 3.6);
-    ctx.fillStyle = "rgba(232, 238, 248, 0.80)";
-    ctx.strokeStyle = "rgba(18, 16, 20, 0.45)";
-    ctx.lineWidth = s(0.6);
-    ctx.beginPath();
-    ctx.arc(cx, 0, r, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-  }
-
-  // Double-dot octave inlays: frets 12 and 24
-  for (const n of DOUBLE_DOT_FRETS) {
-    const cx = (fretPositions[n - 1] + fretPositions[n]) * 0.5;
-    const r = s(n === 24 ? 2.2 : 3.3);
-    const dy = s(9.2);
-    ctx.fillStyle = "rgba(232, 238, 248, 0.84)";
-    ctx.strokeStyle = "rgba(18, 16, 20, 0.45)";
-    ctx.lineWidth = s(0.6);
-    for (const sign of [-1, 1]) {
-      ctx.beginPath();
-      ctx.arc(cx, sign * dy, r, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
+    // Palm polygon padded outward
+    const palmIdx = [0, 1, 2, 5, 9, 13, 17] as const;
+    let cx = 0;
+    let cy = 0;
+    for (const idx of palmIdx) {
+      cx += strumLm[idx].x;
+      cy += strumLm[idx].y;
     }
+    cx /= palmIdx.length;
+    cy /= palmIdx.length;
+
+    palmIdx.forEach((idx, k) => {
+      const p = strumLm[idx];
+      const vx = p.x - cx;
+      const vy = p.y - cy;
+      const d = Math.max(1, Math.hypot(vx, vy));
+      const pad = strumScale * 0.13;
+      const px = p.x + (vx / d) * pad;
+      const py = p.y + (vy / d) * pad;
+      if (k === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.closePath();
+
+    // All 5 fingers + forearm cuff extending past wrist
+    traceHandCapsule(ctx, strumLm, [1, 2, 3, 4], rThumb);
+    traceHandCapsule(ctx, strumLm, [5, 6, 7, 8], rFinger);
+    traceHandCapsule(ctx, strumLm, [9, 10, 11, 12], rFinger);
+    traceHandCapsule(ctx, strumLm, [13, 14, 15, 16], rFinger * 0.95);
+    traceHandCapsule(ctx, strumLm, [17, 18, 19, 20], rFinger * 0.88);
+
+    // Wrist & forearm cuff (extrapolate away from middle MCP 9 -> wrist 0)
+    const w = strumLm[0];
+    const m9 = strumLm[9];
+    const fdx = w.x - m9.x;
+    const fdy = w.y - m9.y;
+    const flen = Math.max(1, Math.hypot(fdx, fdy));
+    const cuffEnd: Pt = {
+      x: w.x + (fdx / flen) * strumScale * 1.4,
+      y: w.y + (fdy / flen) * strumScale * 1.4,
+    };
+    traceHandCapsule(ctx, [w, cuffEnd], [0, 1], rWrist);
   }
 
-  // ── 5. #guitar-pickups (twin high-output humbuckers) ────────────────────────
-  for (const rawPx of REF_HUMBUCKER_XS) {
-    const px = s(rawPx);
-    // Mounting ring
-    ctx.fillStyle = "#0b0c10";
-    ctx.strokeStyle = "rgba(210, 218, 232, 0.30)";
-    ctx.lineWidth = s(1.0);
-    ctx.beginPath();
-    ctx.roundRect(px - s(4), s(-34), s(48), s(68), s(3));
-    ctx.fill();
-    ctx.stroke();
-
-    // 4 corner screws
-    ctx.fillStyle = "#bfc7d4";
-    for (const [sx, sy] of [[px - s(1), s(-30.5)], [px + s(41), s(-30.5)], [px - s(1), s(30.5)], [px + s(41), s(30.5)]]) {
-      ctx.beginPath();
-      ctx.arc(sx, sy, s(1.2), 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // Twin coil bobbins
-    for (const bx of [px + s(1.5), px + s(21.5)]) {
-      const bg = ctx.createLinearGradient(bx, 0, bx + s(17), 0);
-      bg.addColorStop(0, "#111218");
-      bg.addColorStop(0.5, "#282c37");
-      bg.addColorStop(1, "#0f1015");
-      ctx.fillStyle = bg;
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.13)";
-      ctx.lineWidth = s(0.75);
-      ctx.beginPath();
-      ctx.roundRect(bx, s(-27), s(17), s(54), s(3.8));
-      ctx.fill();
-      ctx.stroke();
-    }
-
-    // 12 metallic pole pieces aligned exactly under frozen stringPixelY[0..5]
-    for (let i = 0; i < STRINGS; i++) {
-      const sy = stringPixelY[i];
-      for (const cx of [px + s(10), px + s(30)]) {
-        ctx.fillStyle = makeChromeGrad(ctx, sy - s(2.1), sy + s(2.1));
-        ctx.beginPath();
-        ctx.arc(cx, sy, s(2.0), 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
+  // 2) Fretting hand: ONLY distal/middle phalanges (PIP -> DIP -> TIP) curl OVER front of fretboard,
+  //    while palm & thumb stay BEHIND the 3D guitar neck!
+  if (fretLm && fretLm.length >= 21) {
+    const rTip = Math.max(6.5, fretScale * 0.11);
+    traceHandCapsule(ctx, fretLm, [6, 7, 8], rTip);
+    traceHandCapsule(ctx, fretLm, [10, 11, 12], rTip);
+    traceHandCapsule(ctx, fretLm, [14, 15, 16], rTip * 0.95);
+    traceHandCapsule(ctx, fretLm, [18, 19, 20], rTip * 0.88);
   }
-
-  // ── 6. #guitar-bridge (Tune-o-matic saddle bridge & stop-bar tailpiece) ────
-  {
-    const bx = s(REF_BRIDGE_X);
-    ctx.fillStyle = makeChromeGrad(ctx, s(-33), s(33));
-    ctx.strokeStyle = "rgba(12, 14, 18, 0.78)";
-    ctx.lineWidth = s(1.0);
-    ctx.beginPath();
-    ctx.roundRect(bx - s(6.5), s(-33), s(13), s(66), s(2.4));
-    ctx.fill();
-    ctx.stroke();
-
-    // Mounting thumbwheel posts
-    for (const py of [s(-27.5), s(27.5)]) {
-      ctx.fillStyle = "#cfd6e2";
-      ctx.strokeStyle = "#181b22";
-      ctx.lineWidth = s(1.0);
-      ctx.beginPath();
-      ctx.arc(bx, py, s(4.0), 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-    }
-
-    // 6 staggered intonation saddles aligned to stringPixelY[0..5]
-    for (let i = 0; i < STRINGS; i++) {
-      const sy = stringPixelY[i];
-      const stagger = s(i < 3 ? (2 - i) * 0.85 : (5 - i) * 0.7 - 0.9);
-      ctx.fillStyle = "#232732";
-      ctx.strokeStyle = "#e3e9f2";
-      ctx.lineWidth = s(0.7);
-      ctx.beginPath();
-      ctx.roundRect(bx - s(3.2) + stagger, sy - s(2.1), s(6.4), s(4.2), s(0.8));
-      ctx.fill();
-      ctx.stroke();
-    }
-
-    // Stop-bar tailpiece
-    const tx = s(REF_TAILPIECE_X);
-    ctx.fillStyle = makeChromeGrad(ctx, s(-31), s(31));
-    ctx.strokeStyle = "rgba(12, 14, 18, 0.78)";
-    ctx.lineWidth = s(1.0);
-    ctx.beginPath();
-    ctx.roundRect(tx - s(8), s(-31), s(16), s(62), s(6.5));
-    ctx.fill();
-    ctx.stroke();
-
-    for (const py of [s(-24.5), s(24.5)]) {
-      ctx.fillStyle = "#d9e0ea";
-      ctx.strokeStyle = "#181b22";
-      ctx.lineWidth = s(1.0);
-      ctx.beginPath();
-      ctx.arc(tx, py, s(5.2), 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-      ctx.strokeStyle = "#232732";
-      ctx.lineWidth = s(1.1);
-      ctx.beginPath();
-      ctx.moveTo(tx - s(3.3), py);
-      ctx.lineTo(tx + s(3.3), py);
-      ctx.stroke();
-    }
-  }
-
-  return { offOriginX: minX, offOriginY: minY, offW, offH };
 }
 
 export default function GuitarStage(props: StageProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const webglCanvasRef = useRef<HTMLCanvasElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const handMaskCanvasRef = useRef<HTMLCanvasElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
   const propsRef = useRef(props);
   propsRef.current = props;
 
-  // Persist locked rigid-body state across camera restarts & page loads (Section 3)
+  // Persist locked rigid-body state across camera restarts & page loads
   const guitarStateRef = useRef<GuitarState | null>(null);
   if (guitarStateRef.current === null) {
     const savedScale = loadSavedScale();
@@ -1005,7 +967,7 @@ export default function GuitarStage(props: StageProps) {
       const st = stringsRef.current[i];
       const sp = Math.max(2, localSpacingRef.current);
       st.active = true;
-      st.amplitude = Math.max(0.4, clamp(ev.velocity, 0, 1) * sp * AMPLITUDE_RATIO);
+      st.amplitude = Math.max(0.45, clamp(ev.velocity, 0, 1) * sp * AMPLITUDE_RATIO);
       st.decayRate = ev.palmMuted ? PALM_MUTE_DECAY_SEC : NORMAL_DECAY_SEC;
       st.frequency = VISUAL_STRING_HZ[i];
       st.phase = Math.random() * Math.PI * 2;
@@ -1029,22 +991,31 @@ export default function GuitarStage(props: StageProps) {
 
   useEffect(() => {
     const video = videoRef.current!;
+    const webglCanvas = webglCanvasRef.current!;
     const canvas = canvasRef.current!;
+    const handMaskCanvas = handMaskCanvasRef.current!;
     const box = boxRef.current!;
     const g2 = canvas.getContext("2d")!;
+    const gHand = handMaskCanvas.getContext("2d")!;
     const guitarState = guitarStateRef.current!;
 
-    // Offscreen cache for static guitar body, neck, frets, inlays, pickups, bridge (Section 7)
-    const offscreenCanvas = document.createElement("canvas");
-    let offBounds = { offOriginX: 0, offOriginY: 0, offW: 0, offH: 0 };
-    let offscreenDirty = true;
+    // 3D WebGL guitar scene (True PerspectiveCamera + studio reflections)
+    const guitar3D = createGuitar3DScene(webglCanvas);
 
-    // Runtime resolution-scaled constants G (Section 8)
+    // Pre-baked palm-mute bridge glow
+    const palmGlowCanvas = document.createElement("canvas");
+    let palmGlowRs = -1;
+
+    // Locked Section 3B: Cache container size via ResizeObserver (zero per-frame layout thrashing)
+    let cachedW = box.clientWidth || REF_CANVAS_WIDTH;
+    let cachedH = box.clientHeight || 720;
+    let cachedDpr = Math.min(2, window.devicePixelRatio || 1);
+
     let prevLogicalW = 0;
     let prevLogicalH = 0;
-    let prevDpr = Math.min(2, window.devicePixelRatio || 1);
+    let prevDpr = cachedDpr;
     let geom: RuntimeGeometry = buildRuntimeGeometry(
-      Math.max(320, box.clientWidth || REF_CANVAS_WIDTH) / REF_CANVAS_WIDTH,
+      Math.max(320, cachedW) / REF_CANVAS_WIDTH,
     );
     localSpacingRef.current = geom.G.STRING_SPACING_PX;
     let resizeTimer: number | null = null;
@@ -1054,24 +1025,22 @@ export default function GuitarStage(props: StageProps) {
     let stream: MediaStream | null = null;
     let landmarker: HandLandmarker | null = null;
     let lastVideoTime = -1;
-    let canvasGlowOn = false;
 
     const prevPalm: Partial<Record<Side, { x: number; y: number; t: number }>> = {};
     const lostAt: Partial<Record<Side, number>> = {};
     const lastLm: Partial<Record<Side, Pt[]>> = {};
+    const lastHandScale: Partial<Record<Side, number>> = {};
     const prevCurls: Partial<Record<Side, FingerStates>> = {};
     const landmarkFilters: Partial<Record<Side, { filter: HandLandmarkFilter; role: "fret" | "strum" }>> = {};
     const strumTrackers: Partial<Record<Side, StrumTracker>> = {};
     let prevSwapHands = propsRef.current.swapHands;
 
-    // Section B: Handedness ("right" = left frets, "left" = right frets, null = auto-detect on first chord)
     let detectedHandedness: Handedness | null = propsRef.current.handedness;
     let prevPropHandedness: Handedness | null = propsRef.current.handedness;
     let roleFret: Side | null = detectedHandedness ? fretSideFor(detectedHandedness) : null;
     let roleStrum: Side | null = detectedHandedness ? strumSideFor(detectedHandedness) : null;
     let prevRoleFret: Side | null = roleFret;
 
-    // Section E & F: Fret zone hysteresis + 140ms chord confirmation + 800ms grace period
     let fretZone: FretZone | null = null;
     let pendingChord: { key: string; candidate: ChordCandidate; since: number } | null = null;
     let confirmedEntry: {
@@ -1087,11 +1056,9 @@ export default function GuitarStage(props: StageProps) {
     let fretMuteFired = false;
     let fretMuteUntil = 0;
 
-    // Section G: Active tuning note reference synchronized with Tone.js engine
     let activeTuningId = propsRef.current.engine.getState().tuningId;
     let baseNotes: string[] = [...propsRef.current.engine.getBaseNotes()];
 
-    // Calibration countdown state (Sections 3 & 4)
     let calibActive = false;
     let calibStartMs = 0;
     let calibLastSampleMs = -1e9;
@@ -1102,7 +1069,6 @@ export default function GuitarStage(props: StageProps) {
     let lastCalibUiKey = "";
     let latestBothWristDist: number | null = null;
 
-    // Mute gesture state (coordinated across fretting & strumming hands)
     let fretPalmMuteActive = false;
     let strumPalmMuteSince: number | null = null;
     let strumPalmMuteActive = false;
@@ -1141,7 +1107,6 @@ export default function GuitarStage(props: StageProps) {
         };
         emitChord(confirmedEntry.chord, null, true);
       }
-      // Reset pending candidate so note names recompute cleanly on next frame
       pendingChord = null;
     }
 
@@ -1212,14 +1177,12 @@ export default function GuitarStage(props: StageProps) {
       }
     }
 
-    // ── ONLY place where `guitarState.scale` is ever mutated (Sections 3 & 4) ─
     function calibrate(wristDistancePx: number) {
       const rawScale = wristDistancePx / geom.G.NECK_LENGTH_PX;
       const calibratedScale = clamp(rawScale, MIN_SCALE, MAX_SCALE);
       guitarState.scale = calibratedScale;
       guitarState.calibrated = true;
       saveScale(calibratedScale);
-      offscreenDirty = true; // Invalidate cached offscreen canvas on calibration
       setCalibrated(true);
       setStatus(`Size locked · ${calibratedScale.toFixed(2)}×`);
       reportNeck();
@@ -1233,7 +1196,6 @@ export default function GuitarStage(props: StageProps) {
       calibSamples = [];
       calibWaitingForHands = latestBothWristDist === null;
       calibReason = reason;
-      offscreenDirty = true;
       setStatus("Calibrating guitar size…");
       reportNeck();
       pushCalibUI(now);
@@ -1255,7 +1217,6 @@ export default function GuitarStage(props: StageProps) {
     function stepCalibration(now: number) {
       if (!calibActive) return;
 
-      // Pause waiting if we haven't seen both hands yet
       if (calibWaitingForHands) {
         if (latestBothWristDist !== null && latestBothWristDist > 16) {
           calibWaitingForHands = false;
@@ -1267,7 +1228,6 @@ export default function GuitarStage(props: StageProps) {
         return;
       }
 
-      // Collect a wrist-to-wrist distance sample every 100ms while both hands are visible
       if (
         latestBothWristDist !== null &&
         latestBothWristDist > 16 &&
@@ -1289,7 +1249,6 @@ export default function GuitarStage(props: StageProps) {
           calibrate(medDist);
           pushCalibUI(now);
         } else {
-          // Wait cleanly until both hands appear rather than locking invalid scale
           calibWaitingForHands = true;
           pushCalibUI(now);
         }
@@ -1299,14 +1258,16 @@ export default function GuitarStage(props: StageProps) {
       pushCalibUI(now);
     }
 
-    // ── Section 8: Resolution scaling (startup + window resize) ─────────────
-    function syncCanvasAndResolution(W: number, H: number, dpr: number, now: number) {
+    function syncCanvasAndResolution(W: number, H: number, dpr: number) {
       if (W <= 0 || H <= 0) return;
       const targetW = Math.round(W * dpr);
       const targetH = Math.round(H * dpr);
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
+        handMaskCanvas.width = targetW;
+        handMaskCanvas.height = targetH;
+        guitar3D.syncSize(W, H, dpr);
       }
 
       const widthChanged = prevLogicalW > 0 && Math.abs(W - prevLogicalW) > 4;
@@ -1316,12 +1277,11 @@ export default function GuitarStage(props: StageProps) {
         prevLogicalW = W;
         prevLogicalH = H;
         prevDpr = dpr;
-        geom = buildRuntimeGeometry(W / REF_CANVAS_WIDTH);
+        geom = buildRuntimeGeometry(Math.max(320, W) / REF_CANVAS_WIDTH);
         localSpacingRef.current = geom.G.STRING_SPACING_PX;
-        offscreenDirty = true;
+        guitar3D.syncSize(W, H, dpr);
         reportNeck();
       } else if (widthChanged || dprChanged) {
-        // Keep frozen pose positioned proportionally during resize
         if (guitarState.poseInitialized && prevLogicalW > 0 && prevLogicalH > 0) {
           guitarState.x = (guitarState.x / prevLogicalW) * W;
           guitarState.y = (guitarState.y / prevLogicalH) * H;
@@ -1329,9 +1289,9 @@ export default function GuitarStage(props: StageProps) {
         prevLogicalW = W;
         prevLogicalH = H;
         prevDpr = dpr;
-        geom = buildRuntimeGeometry(W / REF_CANVAS_WIDTH);
+        geom = buildRuntimeGeometry(Math.max(320, W) / REF_CANVAS_WIDTH);
         localSpacingRef.current = geom.G.STRING_SPACING_PX;
-        offscreenDirty = true;
+        guitar3D.syncSize(W, H, dpr);
         if (confirmedEntry) {
           confirmedEntry = {
             ...confirmedEntry,
@@ -1354,13 +1314,11 @@ export default function GuitarStage(props: StageProps) {
             }
           }, RESIZE_RECALIB_DEBOUNCE_MS);
         }
-        void now;
       } else {
         prevLogicalH = H;
       }
     }
 
-    // ── Offset guitar translation origin (includes perpendicular neck offset) ─
     function liveOrigin(): Pt {
       const perp = neckPerpVector(guitarState.angle);
       const perpMult = propsRef.current.neckPerpOffset ?? DEFAULT_NECK_PERP_OFFSET;
@@ -1371,7 +1329,6 @@ export default function GuitarStage(props: StageProps) {
       };
     }
 
-    // ── Exact inverse of forward transform (includes perpendicular offset) ──
     function screenToLocal(px: number, py: number): Pt {
       const origin = liveOrigin();
       const dx = px - origin.x;
@@ -1399,7 +1356,7 @@ export default function GuitarStage(props: StageProps) {
       const st = stringsRef.current[stringIndex];
       const sp = Math.max(2, geom.G.STRING_SPACING_PX);
       st.active = true;
-      st.amplitude = Math.max(0.4, clamp(velocity, 0, 1) * sp * AMPLITUDE_RATIO);
+      st.amplitude = Math.max(0.45, clamp(velocity, 0, 1) * sp * AMPLITUDE_RATIO);
       st.decayRate = isPalmMuted ? PALM_MUTE_DECAY_SEC : NORMAL_DECAY_SEC;
       st.frequency = VISUAL_STRING_HZ[stringIndex];
       st.phase = Math.random() * Math.PI * 2;
@@ -1413,7 +1370,6 @@ export default function GuitarStage(props: StageProps) {
       }
     }
 
-    // ── Section B: Auto-detect dominant hand on first recognizable fret shape ─
     function assignRoles(live: Live[]) {
       if (detectedHandedness !== null) {
         roleFret = fretSideFor(detectedHandedness);
@@ -1421,8 +1377,6 @@ export default function GuitarStage(props: StageProps) {
         return;
       }
 
-      // First use (no saved localStorage handedness): first hand holding a
-      // recognizable fret shape becomes the fret hand, persisted immediately.
       const chordHolders = live.filter((h) => isRecognizableFretShape(h.curls, h.angles, h.thumb));
       if (chordHolders.length >= 1) {
         const chosenFretSide = chordHolders[0].side;
@@ -1439,18 +1393,15 @@ export default function GuitarStage(props: StageProps) {
         return;
       }
 
-      // Provisional assignment before first chord so pose/calibration can follow both wrists
       roleFret = "left";
       roleStrum = "right";
     }
 
-    // ── Section F: Tier 1 Chord Confirmation Pipeline (140ms hold, 800ms grace) ─
     function detectChord(fretH: Live | null, now: number, canvasWidth: number): boolean {
       const effHandedness: Handedness = detectedHandedness ?? "right";
       let nextFretPalmMute = false;
 
       if (fretH) {
-        // Section E: wrist-X fret zone with ±0.03 hysteresis & (1 - x) lefty mirror
         fretZone = detectFretZone(fretH.lm[0].x, canvasWidth, effHandedness, fretZone);
         const tipLocalY = screenToLocal(fretH.lm[8].x, fretH.lm[8].y).y;
 
@@ -1466,7 +1417,6 @@ export default function GuitarStage(props: StageProps) {
         });
 
         if (gesture.kind === "mute") {
-          // Special gesture: Mute fist — releaseAll immediately, emit NO chord object
           pendingChord = null;
           confirmedEntry = null;
           if (!fretMuteFired) {
@@ -1484,7 +1434,6 @@ export default function GuitarStage(props: StageProps) {
         fretMuteFired = false;
 
         if (gesture.kind === "palm_mute") {
-          // Special gesture: flat palm mute — keep last confirmed chord active + append " pm"
           pendingChord = null;
           nextFretPalmMute = true;
           if (confirmedEntry) {
@@ -1496,7 +1445,6 @@ export default function GuitarStage(props: StageProps) {
         ) {
           const cand = gesture.candidate;
           if (confirmedEntry && confirmedEntry.key === cand.key) {
-            // Still holding the confirmed chord — refresh grace timestamp & confidence
             confirmedEntry.lastSeenAt = now;
             const rounded = Math.round(clamp(cand.confidence, 0, 1) * 100) / 100;
             if (Math.abs(rounded - confirmedEntry.chord.confidence) >= 0.03) {
@@ -1504,12 +1452,10 @@ export default function GuitarStage(props: StageProps) {
             }
             pendingChord = null;
           } else if (!pendingChord || pendingChord.key !== cand.key) {
-            // New shape or new fret zone -> reset 140ms hysteresis timer
             pendingChord = { key: cand.key, candidate: cand, since: now };
           } else {
             pendingChord.candidate = cand;
             if (now - pendingChord.since >= CHORD_HOLD_MS) {
-              // Confirmed after continuous 140ms hold — build pixel-space output strictly from frozen arrays
               const built = buildChordOutput(
                 cand,
                 geom.fretPositions,
@@ -1531,18 +1477,15 @@ export default function GuitarStage(props: StageProps) {
             }
           }
         } else {
-          // Confidence < 0.65 or ambiguous gesture -> reset hysteresis timer
           pendingChord = null;
         }
       } else {
-        // Tracking temporarily lost -> reset pending timer, allow 800ms grace period
         pendingChord = null;
         fretMuteFired = false;
       }
 
       syncPalmMute(nextFretPalmMute, strumPalmMuteActive);
 
-      // Step 7 of pipeline: 800ms grace period on last confirmed chord
       if (confirmedEntry && now - confirmedEntry.lastSeenAt > CHORD_GRACE_MS) {
         confirmedEntry = null;
       }
@@ -1557,7 +1500,6 @@ export default function GuitarStage(props: StageProps) {
       return false;
     }
 
-    // ── Tier 2: Strum detection against frozen stringPixelY constants ──────────
     function detectStrum(
       strumH: Live | null,
       now: number,
@@ -1619,7 +1561,6 @@ export default function GuitarStage(props: StageProps) {
           return;
         }
 
-        // Section 5: 60ms chord transition grace window
         const playChord =
           prevConfirmedChord &&
           now - chordChangedAt <= CHORD_CHANGE_STRUM_GRACE_MS &&
@@ -1645,7 +1586,7 @@ export default function GuitarStage(props: StageProps) {
           const entry = tr.strumBuffer[0];
           const cs = playChord.strings[entry.stringIndex];
           if (cs && !cs.muted) {
-            playString(cs, entry.intensity, entry.direction);
+            playString(cs, entry.intensity, entry.direction, entry.audioTime);
             propsRef.current.onStrum(playChord.name, entry.direction, entry.intensity);
           }
           tr.strumBuffer.length = 0;
@@ -1718,7 +1659,6 @@ export default function GuitarStage(props: StageProps) {
           const vertical = Math.abs(s.dy) > STRUM_VERTICAL_RATIO * Math.abs(s.dx);
           if (!vertical) continue;
 
-          // Section 2: Velocity dead zone & quadratic ramp
           const intensity = normalizeStrumVelocity(s.speed / hs);
           if (intensity === 0) continue;
 
@@ -1757,7 +1697,6 @@ export default function GuitarStage(props: StageProps) {
         delete prevCurls.right;
       }
 
-      // ── Live hands: One Euro filtered 3D landmarks + PIP angle finger classifier ─
       const live: Live[] = [];
       res.landmarks.forEach((lmRaw, i) => {
         const raw = res.handedness[i]?.[0]?.categoryName === "Left" ? "left" : "right";
@@ -1785,13 +1724,18 @@ export default function GuitarStage(props: StageProps) {
         prevPalm[side] = { x: m.palm.x, y: m.palm.y, t: now };
         delete lostAt[side];
         lastLm[side] = lm;
+        lastHandScale[side] = m.scale;
         live.push({ lm, m, curls, angles, thumb, wristDown, speed, side });
       });
       (["left", "right"] as Side[]).forEach((s) => {
         if (!live.some((x) => x.side === s)) {
           if (lostAt[s] == null) lostAt[s] = now;
           if (now - (lostAt[s] ?? now) > 400) {
-            delete lastLm[s]; delete prevPalm[s]; delete prevCurls[s]; delete landmarkFilters[s];
+            delete lastLm[s];
+            delete lastHandScale[s];
+            delete prevPalm[s];
+            delete prevCurls[s];
+            delete landmarkFilters[s];
           }
         }
       });
@@ -1810,10 +1754,8 @@ export default function GuitarStage(props: StageProps) {
         p.onRoles(roleFret, roleStrum);
       }
 
-      // ── Position & Rotation from anatomical palm anchors (Scale is FIXED!) ─
       if (fretH && strumH) {
         const palmOffsetRatio = p.palmOffsetRatio ?? DEFAULT_PALM_OFFSET_RATIO;
-        // One Euro-filtered landmarks -> proximal palm anchors (40% wrist -> MCP center)
         const nutPoint = computePalmAnchor(fretH.lm, palmOffsetRatio);
         const bridgePoint = computePalmAnchor(strumH.lm, palmOffsetRatio);
         const dx = bridgePoint.x - nutPoint.x;
@@ -1821,24 +1763,20 @@ export default function GuitarStage(props: StageProps) {
         const rawAnchorDistance = dist(nutPoint, bridgePoint);
         latestBothWristDist = rawAnchorDistance;
 
-        // First-ever launch (no localStorage scale): auto-trigger 3s calibration countdown
         if (!guitarState.calibrated && !calibActive) {
           recalibrate(now, null, false);
         }
 
-        // Hysteresis deadband prevents flipping when anchors pass near-vertical
         const flipDeadband = Math.max(24, Math.max(fretH.m.scale, strumH.m.scale) * 0.35);
         const nextFacing: 1 | -1 = Math.abs(dx) > flipDeadband ? (dx >= 0 ? 1 : -1) : guitarState.facing;
         const facingChanged = guitarState.poseInitialized && nextFacing !== guitarState.facing;
         guitarState.facing = nextFacing;
 
-        // ROTATION (follows palm anchor axis, clamped ±35° from horizontal, EMA α = 0.12)
         const rawAngle = Math.atan2(dy, dx);
         const targetAngle = nextFacing === 1
           ? clamp(rawAngle, -MAX_TILT_RAD, MAX_TILT_RAD)
           : wrapAngle(Math.PI + clamp(wrapAngle(rawAngle - Math.PI), -MAX_TILT_RAD, MAX_TILT_RAD));
 
-        // POSITION (follows midpoint of nutPoint & bridgePoint, EMA α = 0.18)
         const rawMidX = (nutPoint.x + bridgePoint.x) / 2;
         const rawMidY = (nutPoint.y + bridgePoint.y) / 2;
 
@@ -1857,20 +1795,13 @@ export default function GuitarStage(props: StageProps) {
             guitarState.angle = wrapAngle(lerp(guitarState.angle, guitarState.angle + delta, ANGLE_EMA_ALPHA));
           }
         }
-        // NOTE: guitarState.scale is READ-ONLY here — never modified during play!
       } else {
-        // SECTION 10: Single-hand / zero-hand mode — freeze x, y, angle & scale.
-        // Do NOT snap back to default. When both hands return, lerp resumes smoothly.
         latestBothWristDist = null;
       }
 
-      // ── Tier 1: Chord detection pipeline (after pose update so single-note localY is fresh) ─
       const fretMuted = detectChord(fretH, now, W);
-
-      // Block play until initial calibration completes or while recalibrating
       const readyToPlay = guitarState.calibrated && !calibActive && guitarState.poseInitialized;
 
-      // ── Strumming-hand mute gestures (Palm mute & Immediate fist mute) ────
       let fistHolding = false;
       let nextStrumPalmMute = false;
       if (strumH && readyToPlay) {
@@ -1922,7 +1853,6 @@ export default function GuitarStage(props: StageProps) {
         now < mutedBannerUntil ? "Muted" : palmMuteActive ? "Palm mute" : null,
       );
 
-      // ── Tier 2: Strum detection (ambiguous gesture / no chord = silence) ──
       detectStrum(
         strumH,
         now,
@@ -1931,13 +1861,17 @@ export default function GuitarStage(props: StageProps) {
       );
     }
 
-    // ── Dynamic elements drawn in the EXACT same uniform-scaled local space ──
-    function drawDynamicElements(ctx: CanvasRenderingContext2D, now: number, drawScale: number, drawAngle: number): boolean {
+    // ── Dynamic 2D HUD Overlay ──────────────────────────────────────────────
+    function drawDynamicElements(
+      ctx: CanvasRenderingContext2D,
+      now: number,
+      drawScale: number,
+      drawAngle: number,
+    ) {
       const p = propsRef.current;
       const { rs, G, fretPositions, stringPixelY } = geom;
       const s = (v: number) => v * rs;
       const bridgeX = s(REF_BRIDGE_X);
-      const tailX = s(REF_TAILPIECE_X);
       const isPalmMuted = palmMuteActive || palmMuteRef.current;
 
       const frameDt = clamp(now - lastDrawNow, 0, 100);
@@ -1973,7 +1907,7 @@ export default function GuitarStage(props: StageProps) {
             )
           : null;
 
-      // 1) Active fret zone highlight — reads precomputed fretZoneStartX/EndX & s.localX directly
+      // 1) Active fret zone highlight
       if (displayChord) {
         const pressedStrings = displayChord.strings.filter((cs) => !cs.muted && cs.fret > 0);
         const x0 = displayChord.fretZoneStartX;
@@ -1990,13 +1924,12 @@ export default function GuitarStage(props: StageProps) {
           ctx.lineTo(x1, hw1);
           ctx.lineTo(x0, hw0);
           ctx.closePath();
-          ctx.fillStyle = "rgba(0, 212, 255, 0.15)";
+          ctx.fillStyle = "rgba(0, 212, 255, 0.14)";
           ctx.fill();
           ctx.strokeStyle = "rgba(0, 212, 255, 0.55)";
           ctx.lineWidth = s(1.1);
           ctx.stroke();
 
-          // Keep text readable even when rotated 180° for left-handed players
           const flipped = Math.cos(drawAngle) < 0;
           const midX = (x0 + x1) * 0.5;
           const labelY = flipped ? neckHalfW(midX) + s(15) : -neckHalfW(midX) - s(15);
@@ -2033,96 +1966,35 @@ export default function GuitarStage(props: StageProps) {
         }
       }
 
-      // 2) Subtle amber glow at bridge end when palm mute is active (30ms fade in / 50ms fade out)
+      // 2) Pre-baked palm-mute bridge glow (Locked Section 3B)
       if (palmGlowAlpha > 0.01) {
-        const bx = bridgeX - s(6);
         const radius = s(36);
-        const glow = ctx.createRadialGradient(bx, 0, radius * 0.08, bx, 0, radius);
-        glow.addColorStop(0, `rgba(255, 179, 0, ${(0.44 * palmGlowAlpha).toFixed(3)})`);
-        glow.addColorStop(0.55, `rgba(255, 179, 0, ${(0.16 * palmGlowAlpha).toFixed(3)})`);
-        glow.addColorStop(1, "rgba(255, 179, 0, 0)");
-        ctx.fillStyle = glow;
-        ctx.beginPath();
-        ctx.arc(bx, 0, radius, 0, Math.PI * 2);
-        ctx.fill();
+        if (Math.abs(rs - palmGlowRs) > 0.001) {
+          palmGlowRs = rs;
+          paintPalmGlowOffscreen(palmGlowCanvas, radius);
+        }
+        const bx = bridgeX - s(6);
+        ctx.save();
+        ctx.globalAlpha = palmGlowAlpha;
+        ctx.drawImage(palmGlowCanvas, bx - radius, -radius, radius * 2, radius * 2);
+        ctx.restore();
       }
 
-      // 3) The 6 strings using frozen `stringPixelY[0..5]` (quadratic Bezier vibrations)
-      const allStrings = stringsRef.current;
-      let anyActive = false;
-      ctx.lineCap = "round";
-
-      for (let i = 0; i < STRINGS; i++) {
-        const st = allStrings[i];
-        const sy = stringPixelY[i];
-        const tuner = REF_TUNER_POSTS[i];
-        const isWound = i < 3;
-        const baseWidth = s(isWound ? WOUND_BASE_WIDTH : PLAIN_BASE_WIDTH);
-
-        let currentAmplitude = 0;
-        let elapsed = 0;
-        if (st.active) {
-          elapsed = Math.max(0, (now - st.startTime) / 1000);
-          currentAmplitude = st.amplitude * Math.exp(-elapsed / st.decayRate);
-          if (currentAmplitude * drawScale < AMPLITUDE_STOP_PX) {
-            st.active = false;
-            st.amplitude = 0;
-            currentAmplitude = 0;
-          } else {
-            anyActive = true;
-          }
-        }
-
-        // Static headstock lead-in (tuner -> nut) & bridge -> tailpiece anchor
-        ctx.strokeStyle = REST_COLOR;
-        ctx.lineWidth = baseWidth * 0.85;
-        ctx.beginPath();
-        ctx.moveTo(s(tuner.x), s(tuner.y));
-        ctx.lineTo(0, sy);
-        ctx.moveTo(bridgeX, sy);
-        ctx.lineTo(tailX, sy);
-        ctx.stroke();
-
-        // Active string color fade: #FFB300 -> rgba(200, 200, 220, 0.6) over decayRate
-        let strokeColor = REST_COLOR;
-        if (st.active) {
-          const t = clamp(elapsed / st.decayRate, 0, 1);
-          const r = Math.round(255 + (200 - 255) * t);
-          const g = Math.round(179 + (200 - 179) * t);
-          const b = Math.round(0 + (220 - 0) * t);
-          const a = 1.0 + (0.6 - 1.0) * t;
-          strokeColor = `rgba(${r}, ${g}, ${b}, ${a.toFixed(3)})`;
-        }
-
-        const midX = bridgeX * 0.5;
-        const midY = st.active
-          ? sy + currentAmplitude * Math.sin(2 * Math.PI * st.frequency * elapsed + st.phase)
-          : sy;
-
-        ctx.strokeStyle = strokeColor;
-        ctx.lineWidth = st.active
-          ? baseWidth * (1 + 0.18 * clamp(1 - elapsed / st.decayRate, 0, 1))
-          : baseWidth;
-        ctx.beginPath();
-        ctx.moveTo(0, sy);
-        ctx.quadraticCurveTo(midX, midY, bridgeX, sy);
-        ctx.stroke();
-
-        if (palmGlowAlpha > 0.01) {
-          ctx.fillStyle = `rgba(255, 179, 0, ${(0.78 * palmGlowAlpha).toFixed(3)})`;
+      if (palmGlowAlpha > 0.01) {
+        ctx.fillStyle = `rgba(255, 179, 0, ${(0.78 * palmGlowAlpha).toFixed(3)})`;
+        for (let i = 0; i < STRINGS; i++) {
           ctx.beginPath();
-          ctx.arc(bridgeX, sy, s(2.0), 0, Math.PI * 2);
+          ctx.arc(bridgeX, stringPixelY[i], s(2.0), 0, Math.PI * 2);
           ctx.fill();
         }
       }
 
-      // 4) Finger position dots (#00FF88) - reads localX / localY directly from chord output
+      // 3) Finger position dots (#00FF88) with Locked Section 3A minimum pixel floors
       if (displayChord) {
-        const outerR = geom.G.STRING_SPACING_PX * 0.65;
-        const midR = geom.G.STRING_SPACING_PX * 0.44;
-        const innerR = geom.G.STRING_SPACING_PX * 0.20;
+        const outerR = Math.max(s(5.0), geom.G.STRING_SPACING_PX * 0.65);
+        const midR = Math.max(s(3.4), geom.G.STRING_SPACING_PX * 0.44);
+        const innerR = Math.max(s(1.6), geom.G.STRING_SPACING_PX * 0.20);
 
-        // Optional barre capsule when isBarreChord is true (uses exact precomputed localX/localY)
         if (displayChord.isBarreChord && displayChord.barreFret !== null) {
           const barred = displayChord.strings.filter(
             (cs) => !cs.muted && cs.fret === displayChord.barreFret,
@@ -2144,27 +2016,24 @@ export default function GuitarStage(props: StageProps) {
           if (cs.muted) {
             const mx = cs.localX - s(7.5);
             const r = s(2.1);
-            ctx.strokeStyle = "rgba(200, 200, 220, 0.48)";
+            ctx.strokeStyle = "rgba(200, 200, 220, 0.52)";
             ctx.lineWidth = s(1.0);
             ctx.beginPath();
             ctx.moveTo(mx - r, cs.localY - r); ctx.lineTo(mx + r, cs.localY + r);
             ctx.moveTo(mx + r, cs.localY - r); ctx.lineTo(mx - r, cs.localY + r);
             ctx.stroke();
           } else if (cs.fret > 0) {
-            // Outer glow
             ctx.beginPath();
             ctx.arc(cs.localX, cs.localY, outerR, 0, Math.PI * 2);
             ctx.fillStyle = "rgba(0, 255, 136, 0.22)";
             ctx.fill();
 
-            // Middle ring
             ctx.beginPath();
             ctx.arc(cs.localX, cs.localY, midR, 0, Math.PI * 2);
-            ctx.strokeStyle = "rgba(0, 255, 136, 0.72)";
+            ctx.strokeStyle = "rgba(0, 255, 136, 0.78)";
             ctx.lineWidth = s(1.4);
             ctx.stroke();
 
-            // Inner dot
             ctx.beginPath();
             ctx.arc(cs.localX, cs.localY, innerR, 0, Math.PI * 2);
             ctx.fillStyle = "#00FF88";
@@ -2172,18 +2041,55 @@ export default function GuitarStage(props: StageProps) {
           } else {
             ctx.beginPath();
             ctx.arc(cs.localX - s(7.5), cs.localY, s(2.2), 0, Math.PI * 2);
-            ctx.strokeStyle = "rgba(0, 255, 136, 0.72)";
+            ctx.strokeStyle = "rgba(0, 255, 136, 0.78)";
             ctx.lineWidth = s(1.0);
             ctx.stroke();
           }
         }
       }
-
-      return anyActive;
     }
 
-    // ── Main Render Pass (Sections 5 & 7) ───────────────────────────────────
-    function drawScene(now: number, W: number, H: number, dpr: number) {
+    // ── Composite Real Hands Over the 3D Guitar (Contact Shadow + Video Mask) ──
+    function drawForegroundHandsMask(W: number, H: number) {
+      gHand.clearRect(0, 0, W, H);
+      const p = propsRef.current;
+      if (!p.active || video.readyState < 2 || video.videoWidth <= 0) return;
+
+      const strumLm = roleStrum ? lastLm[roleStrum] : undefined;
+      const fretLm = roleFret ? lastLm[roleFret] : undefined;
+      if (!strumLm && !fretLm) return;
+
+      const strumScale = (roleStrum ? lastHandScale[roleStrum] : undefined) ?? 110;
+      const fretScale = (roleFret ? lastHandScale[roleFret] : undefined) ?? 110;
+
+      // 1) Soft contact shadow cast onto the 3D guitar body & fretboard by your hands
+      gHand.save();
+      buildForegroundHandsPath(gHand, strumLm, strumScale, fretLm, fretScale);
+      gHand.shadowColor = "rgba(0, 0, 0, 0.52)";
+      gHand.shadowBlur = 16;
+      gHand.shadowOffsetX = 4;
+      gHand.shadowOffsetY = 8;
+      gHand.fillStyle = "rgba(0, 0, 0, 0.01)";
+      gHand.fill();
+      gHand.restore();
+
+      // 2) Clip live mirrored webcam video to the strumming hand + fretting fingertips
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      const s = Math.max(W / vw, H / vh);
+      const ox = (W - vw * s) / 2;
+      const oy = (H - vh * s) / 2;
+
+      gHand.save();
+      buildForegroundHandsPath(gHand, strumLm, strumScale, fretLm, fretScale);
+      gHand.clip();
+      gHand.translate(W, 0);
+      gHand.scale(-1, 1);
+      gHand.drawImage(video, ox, oy, vw * s, vh * s);
+      gHand.restore();
+    }
+
+    function drawScene(now: number, W: number, H: number) {
       if (W <= 0 || H <= 0) return;
       const p = propsRef.current;
 
@@ -2197,19 +2103,10 @@ export default function GuitarStage(props: StageProps) {
         emitChord(null, null);
       }
 
-      // SECTION 7: Only redraw offscreen canvas when invalidated (startup, calibration, recalibration, resize)
-      if (offscreenDirty) {
-        const bakeRes = clamp(dpr * Math.max(1, guitarState.scale), 1, 3);
-        offBounds = paintStaticGuitarOffscreen(offscreenCanvas, geom, bakeRes);
-        offscreenDirty = false;
-      }
-
       g2.clearRect(0, 0, W, H);
 
       const useLivePose = p.active && guitarState.poseInitialized;
-      // Locked uniform scale — read straight from guitarState.scale, NEVER recomputed per frame!
       const scale = guitarState.scale;
-      // When idle (before hands are first seen), center the full headstock-to-tail silhouette neatly.
       const silhouetteCenterX = (geom.G.TOTAL_LENGTH_PX - geom.G.HEADSTOCK_LENGTH_PX) * 0.5;
       const drawAngle = useLivePose ? guitarState.angle : -0.07;
       const origin = useLivePose
@@ -2219,29 +2116,34 @@ export default function GuitarStage(props: StageProps) {
             y: H * 0.54 - (silhouetteCenterX - geom.G.NECK_LENGTH_PX * 0.5) * scale * Math.sin(drawAngle),
           };
 
-      // Rigid-body uniform transform with anatomical palm anchor + perpendicular neck offset
+      const isPalmMuted = palmMuteActive || palmMuteRef.current;
+
+      // 1) Render True 3D PBR Guitar Layer
+      guitar3D.updateAndRender(
+        origin,
+        drawAngle,
+        scale,
+        geom,
+        stringsRef.current,
+        now,
+        isPalmMuted,
+        H,
+      );
+
+      // 2) Render Foreground Masked Hands ON TOP of the 3D Guitar so you physically hold it
+      drawForegroundHandsMask(W, H);
+
+      // 3) Render 2D HUD Overlay (#00FF88 chord dots, fret zone pill, skeleton)
       g2.save();
       g2.translate(origin.x, origin.y);
       g2.rotate(drawAngle);
-      g2.scale(scale, scale); // ← uniform scale, locked
+      g2.scale(scale, scale);
       g2.translate(-geom.G.NECK_LENGTH_PX / 2, 0);
-      g2.drawImage(
-        offscreenCanvas,
-        offBounds.offOriginX,
-        offBounds.offOriginY,
-        offBounds.offW,
-        offBounds.offH,
-      );
-      const anyActive = drawDynamicElements(g2, now, scale, drawAngle);
+
+      drawDynamicElements(g2, now, scale, drawAngle);
       g2.restore();
 
-      // Single canvas-level CSS drop-shadow when ANY string is active (never per-string)
-      if (anyActive !== canvasGlowOn) {
-        canvasGlowOn = anyActive;
-        canvas.style.filter = anyActive ? ACTIVE_CANVAS_FILTER : "none";
-      }
-
-      // Optional hand skeleton & palm-anchor pivot guide (only when toggled on in Settings)
+      // Optional hand skeleton & palm-anchor pivot guide
       if (p.active && p.showSkeleton) {
         const palmOffsetRatio = p.palmOffsetRatio ?? DEFAULT_PALM_OFFSET_RATIO;
         const fretLm = roleFret ? lastLm[roleFret] : undefined;
@@ -2315,15 +2217,15 @@ export default function GuitarStage(props: StageProps) {
       if (stopped) return;
       raf = requestAnimationFrame(loop);
       const now = performance.now();
-      const W = box.clientWidth;
-      const H = box.clientHeight;
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const W = cachedW;
+      const H = cachedH;
+      const dpr = cachedDpr;
 
-      syncCanvasAndResolution(W, H, dpr, now);
+      syncCanvasAndResolution(W, H, dpr);
       syncTuningIfChanged();
       g2.setTransform(dpr, 0, 0, dpr, 0, 0);
+      gHand.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      // Respond immediately to "Flip Hands" without waiting for a new video frame
       if (propsRef.current.handedness !== prevPropHandedness) {
         const nextH = propsRef.current.handedness;
         prevPropHandedness = nextH;
@@ -2337,7 +2239,6 @@ export default function GuitarStage(props: StageProps) {
         }
       }
 
-      // Respond immediately to manual "↺ Recalibrate Guitar Size" trigger once tracker is ready
       if (propsRef.current.active && landmarker && propsRef.current.recalibrate !== recalHandledRef.current) {
         recalHandledRef.current = propsRef.current.recalibrate;
         recalibrate(now, null, true);
@@ -2362,15 +2263,24 @@ export default function GuitarStage(props: StageProps) {
         stepCalibration(now);
       }
 
-      drawScene(now, W, H, dpr);
+      drawScene(now, W, H);
     };
 
-    const onWindowResize = () => {
+    // Locked Section 3B: ResizeObserver caches container dimensions (zero per-frame layout reads)
+    const resizeObserver = new ResizeObserver((entries) => {
       if (stopped) return;
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      syncCanvasAndResolution(box.clientWidth, box.clientHeight, dpr, performance.now());
-    };
-    window.addEventListener("resize", onWindowResize);
+      const entry = entries[0];
+      if (entry) {
+        cachedW = Math.max(1, Math.round(entry.contentRect.width));
+        cachedH = Math.max(1, Math.round(entry.contentRect.height));
+      } else {
+        cachedW = Math.max(1, box.clientWidth);
+        cachedH = Math.max(1, box.clientHeight);
+      }
+      cachedDpr = Math.min(2, window.devicePixelRatio || 1);
+      syncCanvasAndResolution(cachedW, cachedH, cachedDpr);
+    });
+    resizeObserver.observe(box);
 
     raf = requestAnimationFrame(loop);
 
@@ -2416,10 +2326,10 @@ export default function GuitarStage(props: StageProps) {
     return () => {
       stopped = true;
       cancelAnimationFrame(raf);
-      window.removeEventListener("resize", onWindowResize);
+      resizeObserver.disconnect();
       if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       cancelCalibRef.current = null;
-      canvas.style.filter = "none";
+      guitar3D.dispose();
       stream?.getTracks().forEach((t) => t.stop());
       video.srcObject = null;
       if (props.active) {
@@ -2443,7 +2353,15 @@ export default function GuitarStage(props: StageProps) {
   const ringOffset = ringCircumference * (1 - calibUI.progress);
 
   return (
-    <div ref={boxRef} className="guitar-stage relative h-full w-full overflow-hidden rounded-2xl bg-[#0c0d11] ring-1 ring-white/10">
+    <div
+      ref={boxRef}
+      className={`guitar-stage relative h-full w-full overflow-hidden rounded-2xl ${
+        props.active
+          ? "bg-transparent"
+          : "bg-[radial-gradient(circle_at_50%_48%,#1e222e_0%,#12151d_65%,#0b0d12_100%)]"
+      }`}
+    >
+      {/* Layer 1: Mirrored Live Camera Feed */}
       <video
         ref={videoRef}
         playsInline
@@ -2454,14 +2372,26 @@ export default function GuitarStage(props: StageProps) {
         style={{ transform: "scaleX(-1)" }}
       />
 
-      {/* Unified Canvas compositing cached static SG offscreen canvas + dynamic strings/indicators */}
+      {/* Layer 2: True 3D PBR Guitar & Vibrating Metallic Strings */}
+      <canvas
+        ref={webglCanvasRef}
+        className="pointer-events-none absolute inset-0 h-full w-full"
+      />
+
+      {/* Layer 3: Real-Time Masked Foreground Hands (Strumming Hand + Fretting Fingertips Over Guitar) */}
+      <canvas
+        ref={handMaskCanvasRef}
+        className="pointer-events-none absolute inset-0 h-full w-full"
+      />
+
+      {/* Layer 4: Crisp 2D HUD Overlay (#00FF88 Chord Dots, Fret Zone Pill, Skeleton) */}
       <canvas
         id="guitar-strings"
         ref={canvasRef}
         className="guitar-strings-canvas pointer-events-none absolute inset-0 h-full w-full"
       />
 
-      {/* Section 4 — 3-second calibration countdown overlay */}
+      {/* 3-second calibration countdown overlay */}
       {props.active && calibUI.active && (
         <div className="calib-overlay" role="status" aria-live="polite">
           <div className="calib-card">
