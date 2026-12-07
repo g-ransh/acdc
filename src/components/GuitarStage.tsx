@@ -23,6 +23,10 @@ import {
   isWristFacingDown, strumSideFor,
   type FingerStates, type HandMetrics, type Handedness, type Pt, type Side, type ThumbState,
 } from "../lib/gestures";
+import {
+  convoluteSongStep,
+  type ElectricGuitarSong,
+} from "../lib/song";
 
 const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/wasm";
 const MODEL_URL =
@@ -38,9 +42,9 @@ function loadLandmarker(): Promise<HandLandmarker> {
       const common = {
         runningMode: "VIDEO" as const,
         numHands: 2,
-        minHandDetectionConfidence: 0.6,
-        minHandPresenceConfidence: 0.6,
-        minTrackingConfidence: 0.6,
+        minHandDetectionConfidence: 0.55,
+        minHandPresenceConfidence: 0.55,
+        minTrackingConfidence: 0.55,
       };
       try {
         return await HandLandmarker.createFromOptions(vision, {
@@ -227,25 +231,26 @@ const AMPLITUDE_RATIO = 0.36;
 const AMPLITUDE_STOP_PX = 0.25;
 
 // ── Tier 1: Chord detection (fretting hand) ─────────────────────────────────
-const CHORD_HOLD_MS = 140;
-const CHORD_GRACE_MS = 800;
+const CHORD_HOLD_MS = 130;
+const CHORD_GRACE_MS = 850;
 
-// ── Locked Section 3C: Tier 2 Strum detection (strumming hand) ──────────────
-const STRUM_MIN_VELOCITY = 0.010;      // string spacings per ms
-const STRUM_VERTICAL_RATIO = 2.5;      // |dy| > 2.5 * |dx|
-const STRING_HIT_PADDING_RATIO = 0.42; // 42% padding each side = 84% coverage, 16% dead zone
-const CHORD_STRUM_WINDOW_MS = 80;      // 3+ strings within 80ms = chord strum
-const SINGLE_STRING_WINDOW_MS = 30;    // 1 string + 30ms idle = single pluck
+// ── Pro-Response Tier 2: Strum detection (fast wrist flicks & downstrokes) ──
+const STRUM_MIN_VELOCITY = 0.004;      // string spacings per ms — catches fast flicks
+const STRUM_VERTICAL_RATIO = 1.15;     // accepts natural diagonal wrist sweeps
+const STRING_HIT_PADDING_RATIO = 0.48; // 96% string coverage for zero-drop crossings
+const CHORD_STRUM_WINDOW_MS = 75;      // 2+ strings within 75ms = chord strum
+const SINGLE_STRING_WINDOW_MS = 26;    // 1 string + 26ms idle = crisp single pluck
+const STRING_REHIT_COOLDOWN_MS = 55;   // prevents duplicate bounce while enabling fast riffs
 const CHORD_CHANGE_STRUM_GRACE_MS = 60;
-const STRUM_VELOCITY_DEADZONE = 0.004; // normalized units/ms — below this = ignored
-const STRUM_VELOCITY_MAX = 0.035;      // normalized units/ms — above this = full volume
-const STRUM_GAP_MS = 100;
-const STROKE_IDLE_MS = 150;
+const STRUM_VELOCITY_DEADZONE = 0.0022;
+const STRUM_VELOCITY_MAX = 0.032;
+const STRUM_GAP_MS = 160;
+const STROKE_IDLE_MS = 110;
 const PALM_MUTE_HOLD_MS = 65;
 const FIST_MUTE_HOLD_MS = 65;
 
 const FRET_FILTER_PARAMS = { minCutoff: 2.4, beta: 0.12, dCutoff: 1.0 } as const;
-const STRUM_FILTER_PARAMS = { minCutoff: 1.8, beta: 0.85, dCutoff: 1.0 } as const;
+const STRUM_FILTER_PARAMS = { minCutoff: 2.2, beta: 1.25, dCutoff: 1.0 } as const;
 
 function normalizeStrumVelocity(rawVelocity: number): number {
   if (rawVelocity < STRUM_VELOCITY_DEADZONE) return 0;
@@ -253,7 +258,7 @@ function normalizeStrumVelocity(rawVelocity: number): number {
     (rawVelocity - STRUM_VELOCITY_DEADZONE) /
     (STRUM_VELOCITY_MAX - STRUM_VELOCITY_DEADZONE);
   const clamped = Math.min(t, 1.0);
-  return clamped * clamped;
+  return Math.max(0.28, clamped * clamped);
 }
 
 // ── Transform smoothing (position & rotation ONLY; scale is locked) ─────────
@@ -296,6 +301,8 @@ export type StageProps = {
   handedness: Handedness | null;
   onHandedness: (handedness: Handedness) => void;
   previewChord?: PreviewChord;
+  selectedSong?: ElectricGuitarSong | null;
+  onSongProgress?: (stepIndex: number, totalSteps: number, stepLabel: string) => void;
   recalibrate: number;
   onChord: (chord: ConfirmedChord | null, specialGesture?: "mute" | null) => void;
   onSongChordMatch?: (chord: ConfirmedChord | null) => void;
@@ -350,11 +357,12 @@ type StrumBufferEntry = {
 
 type StrumTracker = {
   index: Contact;
+  middle: Contact;
   wrist: Contact;
   strokeId: number;
   strokeDir: number;
   strokeFastAt: number;
-  stringStroke: number[];
+  lastStringHitAt: number[];
   strumBuffer: StrumBufferEntry[];
   strumStartTime: number;
 };
@@ -514,7 +522,7 @@ type Guitar3DScene = {
     now: number,
     isPalmMuted: boolean,
     viewH: number,
-  ) => boolean;
+  ) => void;
   dispose: () => void;
 };
 
@@ -643,7 +651,7 @@ function createGuitar3DScene(canvas3D: HTMLCanvasElement): Guitar3DScene {
       camera.updateProjectionMatrix();
     },
     updateAndRender(origin, drawAngle, scale, geom, strings, now, isPalmMuted, viewH) {
-      if (!state.modelReady) return false;
+      if (!state.modelReady) return;
 
       const totalScale = scale * geom.rs;
       rootGroup.position.set(origin.x, viewH - origin.y, 0);
@@ -657,7 +665,6 @@ function createGuitar3DScene(canvas3D: HTMLCanvasElement): Guitar3DScene {
       tiltGroup.rotation.y = lerp(tiltGroup.rotation.y, targetTiltY, 0.14);
       tiltGroup.position.set(-GUITAR_CONSTANTS.NECK_LENGTH_PX * 0.5, 0, 0);
 
-      let anyActive = false;
       for (let i = 0; i < STRINGS; i++) {
         const st = strings[i];
         const s3d = strings3D[i];
@@ -676,8 +683,6 @@ function createGuitar3DScene(canvas3D: HTMLCanvasElement): Guitar3DScene {
             st.active = false;
             st.amplitude = 0;
             currentAmp = 0;
-          } else {
-            anyActive = true;
           }
         }
 
@@ -719,7 +724,6 @@ function createGuitar3DScene(canvas3D: HTMLCanvasElement): Guitar3DScene {
       }
 
       renderer.render(scene, camera);
-      return anyActive;
     },
     dispose() {
       state.disposed = true;
@@ -833,7 +837,7 @@ function createGuitar3DScene(canvas3D: HTMLCanvasElement): Guitar3DScene {
   return state;
 }
 
-// ── Real-Time Foreground Hand Masking (Strumming Hand + Fretting Fingertips Over Guitar) ──
+// ── Smooth Foreground Hand Masking (Strumming Hand + Fretting Fingertips Over Guitar) ──
 function traceHandCapsule(
   ctx: CanvasRenderingContext2D,
   lm: Pt[],
@@ -850,8 +854,8 @@ function traceHandCapsule(
     if (len < 0.5) continue;
     const nx = -dy / len;
     const ny = dx / len;
-    const rA = baseRadius * (1 - i * 0.08);
-    const rB = baseRadius * (1 - (i + 1) * 0.08);
+    const rA = baseRadius * (1 - i * 0.09);
+    const rB = baseRadius * (1 - (i + 1) * 0.09);
     const ang = Math.atan2(dy, dx);
 
     ctx.moveTo(a.x + nx * rA, a.y + ny * rA);
@@ -873,9 +877,9 @@ function buildForegroundHandsPath(
   ctx.beginPath();
 
   if (strumLm && strumLm.length >= 21) {
-    const rFinger = Math.max(7, strumScale * 0.115);
-    const rThumb = Math.max(8, strumScale * 0.135);
-    const rWrist = Math.max(18, strumScale * 0.28);
+    const rFinger = Math.max(7.5, strumScale * 0.12);
+    const rThumb = Math.max(8.5, strumScale * 0.14);
+    const rWrist = Math.max(19, strumScale * 0.29);
 
     const palmIdx = [0, 1, 2, 5, 9, 13, 17] as const;
     let cx = 0;
@@ -887,17 +891,29 @@ function buildForegroundHandsPath(
     cx /= palmIdx.length;
     cy /= palmIdx.length;
 
-    palmIdx.forEach((idx, k) => {
+    const poly: Pt[] = palmIdx.map((idx) => {
       const p = strumLm[idx];
       const vx = p.x - cx;
       const vy = p.y - cy;
       const d = Math.max(1, Math.hypot(vx, vy));
-      const pad = strumScale * 0.13;
-      const px = p.x + (vx / d) * pad;
-      const py = p.y + (vy / d) * pad;
-      if (k === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      const pad = strumScale * 0.14;
+      return {
+        x: p.x + (vx / d) * pad,
+        y: p.y + (vy / d) * pad,
+      };
     });
+
+    for (let k = 0; k < poly.length; k++) {
+      const curr = poly[k];
+      const next = poly[(k + 1) % poly.length];
+      const midX = (curr.x + next.x) * 0.5;
+      const midY = (curr.y + next.y) * 0.5;
+      if (k === 0) {
+        const prev = poly[poly.length - 1];
+        ctx.moveTo((prev.x + curr.x) * 0.5, (prev.y + curr.y) * 0.5);
+      }
+      ctx.quadraticCurveTo(curr.x, curr.y, midX, midY);
+    }
     ctx.closePath();
 
     traceHandCapsule(ctx, strumLm, [1, 2, 3, 4], rThumb);
@@ -912,14 +928,14 @@ function buildForegroundHandsPath(
     const fdy = w.y - m9.y;
     const flen = Math.max(1, Math.hypot(fdx, fdy));
     const cuffEnd: Pt = {
-      x: w.x + (fdx / flen) * strumScale * 1.4,
-      y: w.y + (fdy / flen) * strumScale * 1.4,
+      x: w.x + (fdx / flen) * strumScale * 1.45,
+      y: w.y + (fdy / flen) * strumScale * 1.45,
     };
     traceHandCapsule(ctx, [w, cuffEnd], [0, 1], rWrist);
   }
 
   if (fretLm && fretLm.length >= 21) {
-    const rTip = Math.max(6.5, fretScale * 0.11);
+    const rTip = Math.max(6.8, fretScale * 0.112);
     traceHandCapsule(ctx, fretLm, [6, 7, 8], rTip);
     traceHandCapsule(ctx, fretLm, [10, 11, 12], rTip);
     traceHandCapsule(ctx, fretLm, [14, 15, 16], rTip * 0.95);
@@ -936,7 +952,6 @@ export default function GuitarStage(props: StageProps) {
   const propsRef = useRef(props);
   propsRef.current = props;
 
-  // Persist locked rigid-body state across camera restarts & page loads
   const guitarStateRef = useRef<GuitarState | null>(null);
   if (guitarStateRef.current === null) {
     const savedScale = loadSavedScale();
@@ -954,7 +969,6 @@ export default function GuitarStage(props: StageProps) {
   const cancelCalibRef = useRef<(() => void) | null>(null);
   const recalHandledRef = useRef<number>(props.recalibrate);
 
-  // Manual 1–8 keyboard chord & pointer-drag strumming refs
   const manualPresetRef = useRef<QuickChordPreset | null>(null);
   const manualChordRef = useRef<ConfirmedChord | null>(null);
   const selectQuickChordRef = useRef<((preset: QuickChordPreset | null) => void) | null>(null);
@@ -963,6 +977,10 @@ export default function GuitarStage(props: StageProps) {
     onMove: (clientX: number, clientY: number) => void;
     onUp: () => void;
   } | null>(null);
+
+  const songStepIndexRef = useRef<number>(0);
+  const songCycleCountRef = useRef<number>(0);
+  const songPreviewChordRef = useRef<ConfirmedChord | null>(null);
 
   const [status, setStatus] = useState("");
   const [muteLabel, setMuteLabel] = useState<string | null>(null);
@@ -979,12 +997,10 @@ export default function GuitarStage(props: StageProps) {
     reason: null,
   });
 
-  // Shared per-string vibration states & latest local spacing for Tone.js sync
   const stringsRef = useRef<StringState[]>(createIdleStrings());
   const localSpacingRef = useRef<number>(GUITAR_CONSTANTS.STRING_SPACING_PX);
   const palmMuteRef = useRef<boolean>(false);
 
-  // Report restored localStorage calibration immediately on mount
   useEffect(() => {
     const gs = guitarStateRef.current!;
     propsRef.current.onNeck({
@@ -996,7 +1012,39 @@ export default function GuitarStage(props: StageProps) {
     });
   }, []);
 
-  // Keyboard shortcuts 1–8 for quick chord bank (0 / Escape clears manual override)
+  useEffect(() => {
+    songStepIndexRef.current = 0;
+    songCycleCountRef.current = 0;
+    const song = props.selectedSong;
+    if (!song || song.steps.length === 0) {
+      songPreviewChordRef.current = null;
+      return;
+    }
+    const first = song.steps[0];
+    const baseGeom = buildRuntimeGeometry(
+      Math.max(320, boxRef.current?.clientWidth || REF_CANVAS_WIDTH) / REF_CANVAS_WIDTH,
+    );
+    const fretted = first.frets.filter((f): f is number => f !== null && f > 0);
+    const built = buildChordOutput(
+      {
+        name: first.label,
+        frets: [...first.frets],
+        fretPosition: fretted.length > 0 ? Math.min(...fretted) : 0,
+        isBarreChord: false,
+        barreFret: null,
+        confidence: 1,
+      },
+      baseGeom.fretPositions,
+      baseGeom.stringPixelY,
+      props.engine.getBaseNotes(),
+      Boolean(first.palmMute),
+    );
+    songPreviewChordRef.current = built;
+    setHudChord(built);
+    props.onChord(built, null);
+    props.onSongProgress?.(1, song.steps.length, first.label);
+  }, [props.selectedSong]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -1028,7 +1076,6 @@ export default function GuitarStage(props: StageProps) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  // Subscribe directly to Tone.js engine pluck & mute events
   useEffect(() => {
     const engine = props.engine;
     const unsubPluck = engine.onPluck((ev) => {
@@ -1074,7 +1121,6 @@ export default function GuitarStage(props: StageProps) {
     const palmGlowCanvas = document.createElement("canvas");
     let palmGlowRs = -1;
 
-    // Locked Section 3B: Cache container size via ResizeObserver (zero per-frame layout thrashing)
     let cachedW = box.clientWidth || REF_CANVAS_WIDTH;
     let cachedH = box.clientHeight || 720;
     let cachedDpr = Math.min(2, window.devicePixelRatio || 1);
@@ -1193,11 +1239,10 @@ export default function GuitarStage(props: StageProps) {
         emitChord(built, null, true);
       } else {
         manualChordRef.current = null;
-        emitChord(confirmedEntry?.chord ?? null, null, true);
+        emitChord(songPreviewChordRef.current ?? confirmedEntry?.chord ?? null, null, true);
       }
     };
 
-    // Rehydrate active manual chord if one was already selected before camera toggle
     if (manualPresetRef.current) {
       manualChordRef.current = buildQuickChord(manualPresetRef.current);
       emitChord(manualChordRef.current, null, true);
@@ -1218,7 +1263,7 @@ export default function GuitarStage(props: StageProps) {
           ...confirmedEntry,
           chord: recomputeChordForTuning(confirmedEntry.chord, baseNotes, confirmedEntry.naming),
         };
-        if (!manualChordRef.current) {
+        if (!manualChordRef.current && !songPreviewChordRef.current) {
           emitChord(confirmedEntry.chord, null, true);
         }
       }
@@ -1247,7 +1292,7 @@ export default function GuitarStage(props: StageProps) {
               ...confirmedEntry,
               chord: { ...confirmedEntry.chord, name: renamed },
             };
-            if (!manualChordRef.current) {
+            if (!manualChordRef.current && !songPreviewChordRef.current) {
               emitChord(confirmedEntry.chord, null, true);
             }
           }
@@ -1433,7 +1478,7 @@ export default function GuitarStage(props: StageProps) {
             ...confirmedEntry,
             chord: rebindChordCoordinates(confirmedEntry.chord, geom.fretPositions, geom.stringPixelY),
           };
-          if (!manualChordRef.current) {
+          if (!manualChordRef.current && !songPreviewChordRef.current) {
             emitChord(confirmedEntry.chord, null, true);
           }
         }
@@ -1502,7 +1547,7 @@ export default function GuitarStage(props: StageProps) {
       fretZone = null;
       fretMuteFired = false;
       syncPalmMute(false, strumPalmMuteActive);
-      emitChord(manualChordRef.current ?? null, null);
+      emitChord(songPreviewChordRef.current ?? manualChordRef.current ?? null, null);
     }
 
     function triggerLocalPluck(stringIndex: number, velocity: number, isPalmMuted: boolean, now: number) {
@@ -1643,7 +1688,11 @@ export default function GuitarStage(props: StageProps) {
         confirmedEntry = null;
       }
 
-      const effectiveChord = manualChordRef.current ?? confirmedEntry?.chord ?? null;
+      const effectiveChord =
+        songPreviewChordRef.current ??
+        manualChordRef.current ??
+        confirmedEntry?.chord ??
+        null;
       if (effectiveChord) {
         emitChord(effectiveChord, null);
       } else if (now < fretMuteUntil) {
@@ -1703,6 +1752,77 @@ export default function GuitarStage(props: StageProps) {
       }
     }
 
+    // ── Input-Driven Convoluted Free-Strum Song Step Trigger ──────────────────
+    function triggerSelectedSongStep(velocity: number, direction: Stroke): boolean {
+      const song = propsRef.current.selectedSong;
+      if (!song || song.steps.length === 0) return false;
+
+      const idx = songStepIndexRef.current % song.steps.length;
+      const step = song.steps[idx];
+      const convoluted = convoluteSongStep(step, {
+        velocity,
+        direction,
+        userPalmMuted: palmMuteActive,
+        cycleCount: songCycleCountRef.current,
+        stepIndex: idx,
+      });
+
+      const eng = propsRef.current.engine;
+      const wasPalmMuted = palmMuteActive;
+      for (const noteTrig of convoluted.notes) {
+        const fire = () => {
+          if (stopped) return;
+          if (noteTrig.palmMute !== wasPalmMuted) {
+            eng.setPalmMute(noteTrig.palmMute);
+          }
+          const cs: ConfirmedChord["strings"][number] = {
+            stringIndex: noteTrig.stringIndex,
+            fret: noteTrig.fret,
+            note: "",
+            muted: false,
+            localX: geom.fretPositions[noteTrig.fret] ?? 0,
+            localY: geom.stringPixelY[noteTrig.stringIndex] ?? 0,
+          };
+          playStringWithEngine(cs, noteTrig.velocity, direction, performance.now());
+          if (noteTrig.palmMute !== wasPalmMuted) {
+            eng.setPalmMute(wasPalmMuted);
+          }
+        };
+        if (noteTrig.delayMs <= 1) {
+          fire();
+        } else {
+          window.setTimeout(fire, noteTrig.delayMs);
+        }
+      }
+
+      propsRef.current.onStrum(convoluted.displayLabel, direction, velocity);
+
+      const nextIdx = (idx + 1) % song.steps.length;
+      if (nextIdx === 0) songCycleCountRef.current += 1;
+      songStepIndexRef.current = nextIdx;
+
+      const nextStep = song.steps[nextIdx];
+      const nextFretted = nextStep.frets.filter((f): f is number => f !== null && f > 0);
+      const nextBuilt = buildChordOutput(
+        {
+          name: nextStep.label,
+          frets: [...nextStep.frets],
+          fretPosition: nextFretted.length > 0 ? Math.min(...nextFretted) : 0,
+          isBarreChord: false,
+          barreFret: null,
+          confidence: 1,
+        },
+        geom.fretPositions,
+        geom.stringPixelY,
+        baseNotes,
+        Boolean(nextStep.palmMute),
+      );
+      songPreviewChordRef.current = nextBuilt;
+      emitChord(nextBuilt, null, true);
+      propsRef.current.onSongProgress?.(nextIdx + 1, song.steps.length, nextStep.label);
+      return true;
+    }
+
     // ── Pointer / Mouse Drag Strumming across geom.stringPixelY[] ────────────
     let pointerTracker: {
       prevX: number;
@@ -1710,7 +1830,7 @@ export default function GuitarStage(props: StageProps) {
       prevT: number;
       strokeId: number;
       strokeDir: number;
-      stringStroke: number[];
+      lastStringHitAt: number[];
       strumBuffer: StrumBufferEntry[];
       strumStartTime: number;
     } | null = null;
@@ -1720,6 +1840,18 @@ export default function GuitarStage(props: StageProps) {
       pointerTracker.strumBuffer = pointerTracker.strumBuffer.filter(
         (e) => now - e.timestamp <= CHORD_STRUM_WINDOW_MS,
       );
+      if (pointerTracker.strumBuffer.length === 0) return;
+
+      if (propsRef.current.selectedSong) {
+        const latest = pointerTracker.strumBuffer[pointerTracker.strumBuffer.length - 1];
+        const avgIntensity =
+          pointerTracker.strumBuffer.reduce((sum, e) => sum + e.intensity, 0) /
+          pointerTracker.strumBuffer.length;
+        triggerSelectedSongStep(avgIntensity, latest.direction);
+        pointerTracker.strumBuffer.length = 0;
+        return;
+      }
+
       const activeChord =
         manualChordRef.current ??
         confirmedEntry?.chord ??
@@ -1729,7 +1861,7 @@ export default function GuitarStage(props: StageProps) {
         return;
       }
 
-      if (pointerTracker.strumBuffer.length >= 3) {
+      if (pointerTracker.strumBuffer.length >= 2) {
         const latest = pointerTracker.strumBuffer[pointerTracker.strumBuffer.length - 1];
         const avgIntensity =
           pointerTracker.strumBuffer.reduce((sum, e) => sum + e.intensity, 0) /
@@ -1741,7 +1873,6 @@ export default function GuitarStage(props: StageProps) {
           }
         }
         propsRef.current.onStrum(activeChord.name, latest.direction, avgIntensity);
-        pointerTracker.stringStroke.fill(pointerTracker.strokeId);
         pointerTracker.strumBuffer.length = 0;
       } else if (
         pointerTracker.strumBuffer.length === 1 &&
@@ -1764,12 +1895,16 @@ export default function GuitarStage(props: StageProps) {
         const py = clientY - rect.top;
         const now = performance.now();
 
-        // Ensure audio context unlocks on first mouse/touch strum when camera is off
         const eng = propsRef.current.engine;
-       if (!eng.getState().samplerReady) {
-         eng.init();
-      }
-        if (!manualChordRef.current && !confirmedEntry && !propsRef.current.active) {
+        if (!eng.getState().samplerReady) {
+          eng.init();
+        }
+        if (
+          !propsRef.current.selectedSong &&
+          !manualChordRef.current &&
+          !confirmedEntry &&
+          !propsRef.current.active
+        ) {
           selectQuickChordRef.current?.(QUICK_CHORD_BANK[0]);
         }
 
@@ -1779,7 +1914,7 @@ export default function GuitarStage(props: StageProps) {
           prevT: now,
           strokeId: 1,
           strokeDir: 0,
-          stringStroke: [-1, -1, -1, -1, -1, -1],
+          lastStringHitAt: [-1e9, -1e9, -1e9, -1e9, -1e9, -1e9],
           strumBuffer: [],
           strumStartTime: 0,
         };
@@ -1801,6 +1936,7 @@ export default function GuitarStage(props: StageProps) {
         pointerTracker.prevT = now;
 
         const activeChord =
+          songPreviewChordRef.current ??
           manualChordRef.current ??
           confirmedEntry?.chord ??
           (!propsRef.current.active ? buildQuickChord(QUICK_CHORD_BANK[0]) : null);
@@ -1813,25 +1949,23 @@ export default function GuitarStage(props: StageProps) {
         }
 
         const bridgeX = REF_BRIDGE_X * geom.rs;
-        const padLocal = 24 * geom.rs;
-        if (currLocal.x < -padLocal || currLocal.x > bridgeX + padLocal) return;
+        const padLocal = 48 * geom.rs;
+        if (currLocal.x < -padLocal || currLocal.x > bridgeX + 75 * geom.rs) return;
 
-        // Normalize pointer drag speed (~140px reference hand scale) into same quadratic curve
         const speedPxPerMs = Math.hypot(dx, dy) / dt;
-        const intensity = Math.max(0.28, normalizeStrumVelocity(speedPxPerMs / 135));
+        const intensity = Math.max(0.32, normalizeStrumVelocity(speedPxPerMs / 120));
         const eng = propsRef.current.engine;
 
         const hits = getStrummedStrings(prevLocal.y, currLocal.y, dt, now);
         for (const hit of hits) {
-          const cs = activeChord.strings[hit.stringIndex];
-          if (!cs || cs.muted || pointerTracker.stringStroke[hit.stringIndex] === pointerTracker.strokeId) {
+          if (now - pointerTracker.lastStringHitAt[hit.stringIndex] < STRING_REHIT_COOLDOWN_MS) {
             continue;
           }
           if (pointerTracker.strumBuffer.some((e) => e.stringIndex === hit.stringIndex)) continue;
           if (pointerTracker.strumBuffer.length === 0) {
             pointerTracker.strumStartTime = hit.crossingTimeMs;
           }
-          pointerTracker.stringStroke[hit.stringIndex] = pointerTracker.strokeId;
+          pointerTracker.lastStringHitAt[hit.stringIndex] = now;
           pointerTracker.strumBuffer.push({
             stringIndex: hit.stringIndex,
             direction: hit.direction,
@@ -1851,16 +1985,35 @@ export default function GuitarStage(props: StageProps) {
       },
     };
 
-    // ── Tier 2: Camera Hand Strum detection against frozen stringPixelY constants ──
+    // ── Pro-Response Tier 2: Camera Hand Strum Detection ────────────────────
     function detectStrum(
       strumH: Live | null,
       now: number,
       canPlay: boolean,
       activeChord: ConfirmedChord | null,
     ) {
+      const hasSong = Boolean(propsRef.current.selectedSong);
+
       const flushStrumBuffer = (tr: StrumTracker) => {
         tr.strumBuffer = tr.strumBuffer.filter((e) => now - e.timestamp <= CHORD_STRUM_WINDOW_MS);
-        if (!canPlay || !activeChord) {
+        if (tr.strumBuffer.length === 0) return;
+
+        if (!canPlay || (!activeChord && !hasSong)) {
+          tr.strumBuffer.length = 0;
+          return;
+        }
+
+        if (hasSong) {
+          const latest = tr.strumBuffer[tr.strumBuffer.length - 1];
+          const avgIntensity =
+            tr.strumBuffer.reduce((sum, e) => sum + e.intensity, 0) / tr.strumBuffer.length;
+          triggerSelectedSongStep(avgIntensity, latest.direction);
+          for (let i = 0; i < STRINGS; i++) tr.lastStringHitAt[i] = now;
+          tr.strumBuffer.length = 0;
+          return;
+        }
+
+        if (!activeChord) {
           tr.strumBuffer.length = 0;
           return;
         }
@@ -1872,7 +2025,7 @@ export default function GuitarStage(props: StageProps) {
             ? prevConfirmedChord
             : activeChord;
 
-        if (tr.strumBuffer.length >= 3) {
+        if (tr.strumBuffer.length >= 2) {
           const latest = tr.strumBuffer[tr.strumBuffer.length - 1];
           const avgIntensity =
             tr.strumBuffer.reduce((sum, e) => sum + e.intensity, 0) / tr.strumBuffer.length;
@@ -1881,9 +2034,9 @@ export default function GuitarStage(props: StageProps) {
             if (cs && !cs.muted) {
               playStringWithEngine(cs, avgIntensity, latest.direction, now, latest.audioTime);
             }
+            tr.lastStringHitAt[i] = now;
           }
           propsRef.current.onStrum(playChord.name, latest.direction, avgIntensity);
-          tr.stringStroke.fill(tr.strokeId);
           tr.strumBuffer.length = 0;
         } else if (
           tr.strumBuffer.length === 1 &&
@@ -1895,6 +2048,7 @@ export default function GuitarStage(props: StageProps) {
             playStringWithEngine(cs, entry.intensity, entry.direction, now, entry.audioTime);
             propsRef.current.onStrum(playChord.name, entry.direction, entry.intensity);
           }
+          tr.lastStringHitAt[entry.stringIndex] = now;
           tr.strumBuffer.length = 0;
         }
       };
@@ -1911,9 +2065,12 @@ export default function GuitarStage(props: StageProps) {
       if (!tr) {
         tr = {
           index: { prev: null, side: [0, 0, 0, 0, 0, 0] },
+          middle: { prev: null, side: [0, 0, 0, 0, 0, 0] },
           wrist: { prev: null, side: [0, 0, 0, 0, 0, 0] },
-          strokeId: 0, strokeDir: 0, strokeFastAt: -1e9,
-          stringStroke: [-1, -1, -1, -1, -1, -1],
+          strokeId: 0,
+          strokeDir: 0,
+          strokeFastAt: -1e9,
+          lastStringHitAt: [-1e9, -1e9, -1e9, -1e9, -1e9, -1e9],
           strumBuffer: [],
           strumStartTime: 0,
         };
@@ -1938,9 +2095,10 @@ export default function GuitarStage(props: StageProps) {
         });
       };
       sample(tr.index, strumH.lm[8]);
+      sample(tr.middle, strumH.lm[12]);
       sample(tr.wrist, strumH.lm[0]);
 
-      if (samples.length > 0 && canPlay && activeChord) {
+      if (samples.length > 0 && canPlay && (activeChord || hasSong)) {
         const screenSpacing = Math.max(1, geom.G.STRING_SPACING_PX * guitarState.scale);
         let fastest = 0;
         let fastestDir = 0;
@@ -1956,25 +2114,29 @@ export default function GuitarStage(props: StageProps) {
           tr.strokeFastAt = now;
         }
 
-        const bridgeX = REF_BRIDGE_X * geom.rs;
-        const padLocal = 16 * geom.rs;
+        const tailX = REF_TAILPIECE_X * geom.rs;
+        const padLeft = 48 * geom.rs;
+        const padRight = 75 * geom.rs;
         const eng = propsRef.current.engine;
 
         for (const s of samples) {
-          if (s.gx < -padLocal || s.gx > bridgeX + padLocal) continue;
-          const vertical = Math.abs(s.dy) > STRUM_VERTICAL_RATIO * Math.abs(s.dx);
-          if (!vertical) continue;
+          if (s.gx < -padLeft || s.gx > tailX + padRight) continue;
+          const diagonalOrVertical = Math.abs(s.dy) * STRUM_VERTICAL_RATIO >= Math.abs(s.dx);
+          if (!diagonalOrVertical) continue;
 
           const intensity = normalizeStrumVelocity(s.speed / hs);
           if (intensity === 0) continue;
 
           const hits = getStrummedStrings(s.prevGy, s.gy, s.dt, now);
           for (const hit of hits) {
-            const cs = activeChord.strings[hit.stringIndex];
-            if (!cs || cs.muted || tr.stringStroke[hit.stringIndex] === tr.strokeId) continue;
+            if (!hasSong && activeChord) {
+              const cs = activeChord.strings[hit.stringIndex];
+              if (!cs || cs.muted) continue;
+            }
+            if (now - tr.lastStringHitAt[hit.stringIndex] < STRING_REHIT_COOLDOWN_MS) continue;
             if (tr.strumBuffer.some((e) => e.stringIndex === hit.stringIndex)) continue;
             if (tr.strumBuffer.length === 0) tr.strumStartTime = hit.crossingTimeMs;
-            tr.stringStroke[hit.stringIndex] = tr.strokeId;
+            tr.lastStringHitAt[hit.stringIndex] = now;
             tr.strumBuffer.push({
               stringIndex: hit.stringIndex,
               direction: hit.direction,
@@ -2131,7 +2293,7 @@ export default function GuitarStage(props: StageProps) {
               snapStringsStraight();
               mutedBannerUntil = now + 450;
               const tr = strumTrackers[strumH.side];
-              if (tr) { tr.index.side.fill(0); tr.wrist.side.fill(0); }
+              if (tr) { tr.index.side.fill(0); tr.middle.side.fill(0); tr.wrist.side.fill(0); }
             }
           }
         } else {
@@ -2162,8 +2324,8 @@ export default function GuitarStage(props: StageProps) {
       detectStrum(
         strumH,
         now,
-        readyToPlay && !fistHolding && !fretMuted,
-        manualChordRef.current ?? confirmedEntry?.chord ?? null,
+        readyToPlay && !fistHolding && (!fretMuted || Boolean(propsRef.current.selectedSong)),
+        songPreviewChordRef.current ?? manualChordRef.current ?? confirmedEntry?.chord ?? null,
       );
     }
 
@@ -2194,26 +2356,28 @@ export default function GuitarStage(props: StageProps) {
       };
 
       const activePreview = p.previewChord && now < p.previewChord.untilMs ? p.previewChord : null;
-      const displayChord: ConfirmedChord | null = manualChordRef.current
-        ? manualChordRef.current
-        : confirmedEntry
-          ? confirmedEntry.chord
-          : activePreview
-            ? buildChordOutput(
-                {
-                  name: activePreview.label,
-                  frets: activePreview.frets.map((f) => (f < 0 ? null : f)),
-                  fretPosition: 0,
-                  isBarreChord: false,
-                  barreFret: null,
-                  confidence: 1,
-                },
-                fretPositions,
-                stringPixelY,
-                baseNotes,
-                isPalmMuted,
-              )
-            : null;
+      const displayChord: ConfirmedChord | null = songPreviewChordRef.current
+        ? songPreviewChordRef.current
+        : manualChordRef.current
+          ? manualChordRef.current
+          : confirmedEntry
+            ? confirmedEntry.chord
+            : activePreview
+              ? buildChordOutput(
+                  {
+                    name: activePreview.label,
+                    frets: activePreview.frets.map((f) => (f < 0 ? null : f)),
+                    fretPosition: 0,
+                    isBarreChord: false,
+                    barreFret: null,
+                    confidence: 1,
+                  },
+                  fretPositions,
+                  stringPixelY,
+                  baseNotes,
+                  isPalmMuted,
+                )
+              : null;
 
       // 1) Active fret zone highlight
       if (displayChord) {
@@ -2321,7 +2485,6 @@ export default function GuitarStage(props: StageProps) {
 
         for (const cs of displayChord.strings) {
           if (cs.muted) {
-            // Red × mute marker near the nut
             const mx = -s(8.5);
             const r = Math.max(s(2.6), 2.2);
             ctx.strokeStyle = "#ff4d6a";
@@ -2333,13 +2496,11 @@ export default function GuitarStage(props: StageProps) {
           } else if (cs.fret > 0) {
             const fingerNum = fingerMap.get(cs.stringIndex) ?? 1;
 
-            // Outer ambient halo
             ctx.beginPath();
             ctx.arc(cs.localX, cs.localY, outerR, 0, Math.PI * 2);
             ctx.fillStyle = "rgba(0, 255, 136, 0.24)";
             ctx.fill();
 
-            // Solid #00FF88 badge disc with dark crisp border
             ctx.beginPath();
             ctx.arc(cs.localX, cs.localY, midR, 0, Math.PI * 2);
             ctx.fillStyle = "#00FF88";
@@ -2348,7 +2509,6 @@ export default function GuitarStage(props: StageProps) {
             ctx.lineWidth = Math.max(s(1.1), 1);
             ctx.stroke();
 
-            // Finger number (1–4) upright inside dot
             ctx.save();
             ctx.translate(cs.localX, cs.localY);
             if (flipped) ctx.rotate(Math.PI);
@@ -2360,7 +2520,6 @@ export default function GuitarStage(props: StageProps) {
             ctx.fillText(String(fingerNum), 0, 0.4);
             ctx.restore();
           } else {
-            // Open string ring near nut
             ctx.beginPath();
             ctx.arc(-s(8.5), cs.localY, Math.max(s(2.5), 2.1), 0, Math.PI * 2);
             ctx.strokeStyle = "rgba(0, 255, 136, 0.85)";
@@ -2371,7 +2530,7 @@ export default function GuitarStage(props: StageProps) {
       }
     }
 
-    // ── Composite Real Hands Over the 3D Guitar (Contact Shadow + Video Mask) ──
+    // ── Composite Real Hands Over the 3D Guitar (Feathered Contact Shadow + Video Mask) ──
     function drawForegroundHandsMask(W: number, H: number) {
       gHand.clearRect(0, 0, W, H);
       const p = propsRef.current;
@@ -2386,10 +2545,10 @@ export default function GuitarStage(props: StageProps) {
 
       gHand.save();
       buildForegroundHandsPath(gHand, strumLm, strumScale, fretLm, fretScale);
-      gHand.shadowColor = "rgba(0, 0, 0, 0.52)";
-      gHand.shadowBlur = 16;
+      gHand.shadowColor = "rgba(0, 0, 0, 0.56)";
+      gHand.shadowBlur = 18;
       gHand.shadowOffsetX = 4;
-      gHand.shadowOffsetY = 8;
+      gHand.shadowOffsetY = 9;
       gHand.fillStyle = "rgba(0, 0, 0, 0.01)";
       gHand.fill();
       gHand.restore();
@@ -2418,9 +2577,9 @@ export default function GuitarStage(props: StageProps) {
       }
       if (confirmedEntry && now - confirmedEntry.lastSeenAt > CHORD_GRACE_MS) {
         confirmedEntry = null;
-        emitChord(manualChordRef.current ?? null, null);
+        emitChord(songPreviewChordRef.current ?? manualChordRef.current ?? null, null);
       } else if (!confirmedEntry && lastChordEmitSig === "MUTE" && now >= fretMuteUntil) {
-        emitChord(manualChordRef.current ?? null, null);
+        emitChord(songPreviewChordRef.current ?? manualChordRef.current ?? null, null);
       }
 
       g2.clearRect(0, 0, W, H);
@@ -2428,7 +2587,6 @@ export default function GuitarStage(props: StageProps) {
       const { origin, drawAngle, scale } = getCurrentPose(W, H);
       const isPalmMuted = palmMuteActive || palmMuteRef.current;
 
-      // 1) Render True 3D PBR Guitar Layer
       guitar3D.updateAndRender(
         origin,
         drawAngle,
@@ -2440,10 +2598,8 @@ export default function GuitarStage(props: StageProps) {
         H,
       );
 
-      // 2) Render Foreground Masked Hands ON TOP of the 3D Guitar so you physically hold it
       drawForegroundHandsMask(W, H);
 
-      // 3) Render 2D HUD Overlay (#00FF88 numbered finger dots, red × mute markers, fret zone pill)
       g2.save();
       g2.translate(origin.x, origin.y);
       g2.rotate(drawAngle);
@@ -2453,7 +2609,6 @@ export default function GuitarStage(props: StageProps) {
       drawDynamicElements(g2, now, scale, drawAngle);
       g2.restore();
 
-      // Optional hand skeleton & palm-anchor pivot guide
       if (p.active && p.showSkeleton) {
         const palmOffsetRatio = p.palmOffsetRatio ?? DEFAULT_PALM_OFFSET_RATIO;
         const fretLm = roleFret ? lastLm[roleFret] : undefined;
@@ -2667,7 +2822,6 @@ export default function GuitarStage(props: StageProps) {
   const ringCircumference = 2 * Math.PI * 28;
   const ringOffset = ringCircumference * (1 - calibUI.progress);
 
-  // Floating chord diagram calculations
   const cardChord = hudChord;
   const cardFingers = cardChord ? computeFingerNumbers(cardChord) : null;
   const cardFretted = cardChord ? cardChord.strings.filter((cs) => !cs.muted && cs.fret > 0) : [];
@@ -2679,7 +2833,7 @@ export default function GuitarStage(props: StageProps) {
     <div
       ref={boxRef}
       onPointerDown={(e) => {
-        if ((e.target as HTMLElement)?.closest("button")) return;
+        if ((e.target as HTMLElement)?.closest("button, input")) return;
         e.currentTarget.setPointerCapture?.(e.pointerId);
         pointerStrumHandlerRef.current?.onDown(e.clientX, e.clientY);
       }}
@@ -2778,10 +2932,10 @@ export default function GuitarStage(props: StageProps) {
         </div>
       )}
 
-      {/* Floating Bottom-Left Chord Diagram Card + 1–8 Quick Chord Selector */}
+      {/* Floating Bottom-Left Liquid Glass Chord Diagram Card + 1–8 Quick Chord Selector */}
       <div className="pointer-events-auto absolute left-4 bottom-4 z-20 flex flex-col gap-2">
         {badgeText && (
-          <div className="flex w-fit items-center gap-2 rounded-full bg-black/65 px-3 py-1.5 ring-1 ring-white/10 backdrop-blur">
+          <div className="liquid-glass flex w-fit items-center gap-2 rounded-full px-3 py-1.5">
             <span
               className={`h-1.5 w-1.5 rounded-full ${
                 muteLabel === "Muted"
@@ -2794,33 +2948,30 @@ export default function GuitarStage(props: StageProps) {
                         ? calibrated
                           ? "bg-emerald-400"
                           : "bg-sky-400"
-                        : "bg-zinc-600"
+                        : "bg-zinc-500"
               }`}
             />
-            <span className="text-[10px] font-medium text-white/80">{badgeText}</span>
+            <span className="text-[10.5px] font-medium text-white/85">{badgeText}</span>
           </div>
         )}
 
-        <div className="w-[216px] rounded-xl bg-[#0b0d13]/85 p-3 ring-1 ring-white/15 shadow-2xl backdrop-blur-md">
+        <div className="liquid-glass w-[216px] rounded-2xl p-3">
           <div className="mb-1.5 flex items-baseline justify-between">
-            <span className="text-sm font-extrabold tracking-tight text-white">
+            <span className="font-sf-display text-sm font-semibold text-white">
               {cardChord ? cardChord.name : "Open / Drag Strings"}
             </span>
-            <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-white/55">
               {cardChord ? `${cardBaseFret}fr` : "Keys 1–8"}
             </span>
           </div>
 
-          {/* 6-String Vertical Fretboard Diagram (E A D G B e left-to-right) */}
           <svg viewBox="0 0 132 104" className="mx-auto block h-24 w-[124px]">
-            {/* Nut or base-fret indicator */}
             {cardBaseFret === 1 ? (
               <rect x="18" y="16" width="96" height="4" rx="1" fill="#e8e2d5" />
             ) : (
               <line x1="18" y1="18" x2="114" y2="18" stroke="rgba(255,255,255,0.35)" strokeWidth="1.5" />
             )}
 
-            {/* Horizontal fret wires */}
             {[1, 2, 3, 4].map((f) => {
               const fy = 18 + f * 19;
               return (
@@ -2836,7 +2987,6 @@ export default function GuitarStage(props: StageProps) {
               );
             })}
 
-            {/* 6 vertical strings + red × mute / open ○ / #00FF88 numbered dots */}
             {[0, 1, 2, 3, 4, 5].map((strIdx) => {
               const sx = 20 + strIdx * 18.4;
               const cs = cardChord?.strings.find((s) => s.stringIndex === strIdx);
@@ -2902,7 +3052,6 @@ export default function GuitarStage(props: StageProps) {
             })}
           </svg>
 
-          {/* 1–8 Quick Chord Bank Pills */}
           <div className="mt-2 grid grid-cols-4 gap-1">
             {QUICK_CHORD_BANK.map((preset) => {
               const active = selectedQuickKey === preset.keyNum;
@@ -2913,10 +3062,10 @@ export default function GuitarStage(props: StageProps) {
                   onClick={() =>
                     selectQuickChordRef.current?.(active ? null : preset)
                   }
-                  className={`rounded-md px-1.5 py-1 text-[10px] font-bold transition ${
+                  className={`rounded-full px-1.5 py-1 text-[10px] font-semibold transition active:scale-95 ${
                     active
-                      ? "bg-[#00FF88] text-zinc-950 shadow-sm"
-                      : "bg-white/8 text-zinc-300 hover:bg-white/15"
+                      ? "bg-[#0066cc] text-white shadow-sm"
+                      : "bg-white/10 text-white/80 hover:bg-white/20"
                   }`}
                 >
                   <span className="opacity-60">{preset.keyNum}:</span>

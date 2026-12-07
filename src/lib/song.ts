@@ -1,133 +1,498 @@
-// "Blasphemous Rumours" — Depeche Mode (words & music: Martin L. Gore).
-// Chord progression and teaching plan for the virtual guitar.
-// Chord names and the section layout only; no lyrics are reproduced here.
+// Electric Guitar Song Database & Input-Driven Convoluted Free-Strum Engine.
 
-import { CHORDS } from "./music";
+import type { PresetId, Stroke } from "./audio";
+import { clamp } from "./gestures";
+import type { TuningId } from "./music";
 
-export const SONG = {
-  title: "Blasphemous Rumours",
-  artist: "Depeche Mode",
-  writer: "Martin L. Gore",
-  key: "F# minor",
-  bpm: 96,
-  strum: "D  D  U  U  D  U",
+export type SongEventStep = {
+  label: string;
+  /** 6 entries [low E .. high e], null = muted */
+  frets: readonly (number | null)[];
+  palmMute?: boolean;
+  isPower?: boolean;
 };
 
-export type Section = {
-  name: string;
-  note: string;
-  bars: string[]; // one chord per bar
-};
-
-export const SECTIONS: Section[] = [
-  {
-    name: "Intro",
-    note: "Four bars, repeated twice. Steady and even — this is the riff the synth plays.",
-    bars: ["F#m", "F#m", "Bm", "C#", "F#m", "F#m", "Bm", "C#"],
-  },
-  {
-    name: "Verse",
-    note: "Long F#m stretches. Change late and let each chord ring.",
-    bars: ["F#m", "F#m", "F#m", "Bm", "C#", "F#m", "Bm", "F#m"],
-  },
-  {
-    name: "Chorus",
-    note: "The lift. D to A/C# walks the bass down, then Bm pulls it back to F#m.",
-    bars: ["D", "A/C#", "Bm", "F#m", "D", "A/C#", "E", "D"],
-  },
-  {
-    name: "Outro",
-    note: "Chorus chords on a loop, getting quieter. End on D.",
-    bars: ["D", "A/C#", "Bm", "F#m", "D", "A/C#", "Bm", "D"],
-  },
-];
-
-/** Flat timeline of every bar in the song, for the backing track. */
-export const TIMELINE: { section: string; chord: string; index: number }[] = SECTIONS.flatMap((s) =>
-  s.bars.map((chord, i) => ({ section: s.name, chord, index: i })),
-);
-
-/** Order the chords are taught in. */
-export const LESSON_ORDER = ["F#m", "Bm", "C#", "D", "A/C#", "E"];
-
-export type Drill = "hold" | "strum" | "loop" | "none";
-
-export type Step = {
+export type ElectricGuitarSong = {
   id: string;
   title: string;
-  body: string;
-  chord?: string;
-  drill: Drill;
-  /** Number of repetitions needed to pass a drill. */
-  goal?: number;
+  artist: string;
+  genre: "Nu-Metal" | "Heavy Metal" | "Hard Rock" | "Grunge" | "Classic Rock" | "Synth Rock";
+  bpm: number;
+  recommendedPreset: PresetId;
+  recommendedTuning: TuningId;
+  steps: readonly SongEventStep[];
 };
 
-export const STEPS: Step[] = [
+const s = (
+  label: string,
+  frets: readonly (number | null)[],
+  palmMute = false,
+  isPower = false,
+): SongEventStep => ({ label, frets, palmMute, isPower });
+
+export const GUITAR_SONGS: readonly ElectricGuitarSong[] = Object.freeze([
   {
-    id: "position",
-    title: "1 · Get in position",
-    body:
-      "Stand back so the camera sees both hands and your elbows. Hold your fret hand up as if gripping a neck. In " +
-      "your strum hand, pinch your thumb and index together like you're holding a pick. Only that pinch — or a " +
-      "pointed index finger — will play strings, so nothing fires by accident.",
-    drill: "none",
+    id: "seven-nation-army",
+    title: "Seven Nation Army",
+    artist: "The White Stripes",
+    genre: "Classic Rock",
+    bpm: 124,
+    recommendedPreset: "crunch",
+    recommendedTuning: "standard",
+    steps: [
+      s("E3", [null, 7, null, null, null, null]),
+      s("E3", [null, 7, null, null, null, null]),
+      s("G3", [null, 10, null, null, null, null]),
+      s("E3", [null, 7, null, null, null, null]),
+      s("D3", [null, 5, null, null, null, null]),
+      s("C3", [null, 3, null, null, null, null]),
+      s("B2", [null, 2, null, null, null, null]),
+    ],
   },
   {
-    id: "width",
-    title: "2 · Size the Telecaster",
-    body:
-      "Hold your hands still for a moment. The camera watches for about a third of a second, measures your hand, " +
-      "and sizes the neck as a real Fender Telecaster — 25.5\" scale, 42mm nut — normalised to you. From then the " +
-      "neck is rigid: it rotates and moves as your two hands move, but its size never changes, like a real guitar. " +
-      "Fully relax your fretting hand to release it and size again.",
-    drill: "none",
+    id: "back-in-black",
+    title: "Back in Black",
+    artist: "AC/DC",
+    genre: "Hard Rock",
+    bpm: 94,
+    recommendedPreset: "crunch",
+    recommendedTuning: "standard",
+    steps: [
+      s("E5", [0, 2, 2, null, null, null], false, true),
+      s("D", [null, null, 0, 2, 3, 2]),
+      s("D", [null, null, 0, 2, 3, 2]),
+      s("D", [null, null, 0, 2, 3, 2]),
+      s("A5", [null, 0, 2, 2, null, null], false, true),
+      s("A5", [null, 0, 2, 2, null, null], false, true),
+      s("A5", [null, 0, 2, 2, null, null], false, true),
+      s("G3", [null, null, null, 0, null, null]),
+      s("E3", [null, null, 2, null, null, null]),
+      s("D3", [null, null, 0, null, null, null]),
+      s("B2", [null, 2, null, null, null, null]),
+      s("A2", [null, 0, null, null, null, null]),
+    ],
   },
-  ...LESSON_ORDER.map((id, i) => {
-    const c = CHORDS[id];
+  {
+    id: "highway-to-hell",
+    title: "Highway to Hell",
+    artist: "AC/DC",
+    genre: "Hard Rock",
+    bpm: 116,
+    recommendedPreset: "crunch",
+    recommendedTuning: "standard",
+    steps: [
+      s("A5", [null, 0, 2, 2, null, null], false, true),
+      s("A5", [null, 0, 2, 2, null, null], false, true),
+      s("A5", [null, 0, 2, 2, null, null], false, true),
+      s("D/F#", [2, null, 0, 2, 3, null]),
+      s("D/F#", [2, null, 0, 2, 3, null]),
+      s("G5", [3, 5, 5, null, null, null], false, true),
+      s("D/F#", [2, null, 0, 2, 3, null]),
+      s("G5", [3, 5, 5, null, null, null], false, true),
+      s("D/F#", [2, null, 0, 2, 3, null]),
+      s("A5", [null, 0, 2, 2, null, null], false, true),
+    ],
+  },
+  {
+    id: "enter-sandman",
+    title: "Enter Sandman",
+    artist: "Metallica",
+    genre: "Heavy Metal",
+    bpm: 123,
+    recommendedPreset: "metal",
+    recommendedTuning: "standard",
+    steps: [
+      s("E2", [0, null, null, null, null, null], true),
+      s("E3", [null, null, 2, null, null, null]),
+      s("G3", [null, null, 5, null, null, null]),
+      s("A#2", [null, 1, null, null, null, null]),
+      s("A2", [null, 0, null, null, null, null]),
+      s("E3", [null, null, 2, null, null, null]),
+      s("E2", [0, null, null, null, null, null], true),
+      s("F#5", [2, 4, 4, null, null, null], false, true),
+      s("F5", [1, 3, 3, null, null, null], false, true),
+      s("E5", [0, 2, 2, null, null, null], true, true),
+    ],
+  },
+  {
+    id: "master-of-puppets",
+    title: "Master of Puppets",
+    artist: "Metallica",
+    genre: "Heavy Metal",
+    bpm: 212,
+    recommendedPreset: "metal",
+    recommendedTuning: "standard",
+    steps: [
+      s("E5", [0, 2, 2, null, null, null], false, true),
+      s("E2", [0, null, null, null, null, null], true),
+      s("E2", [0, null, null, null, null, null], true),
+      s("E3", [null, null, 2, null, null, null]),
+      s("E2", [0, null, null, null, null, null], true),
+      s("E2", [0, null, null, null, null, null], true),
+      s("D#3", [null, null, 1, null, null, null]),
+      s("E2", [0, null, null, null, null, null], true),
+      s("E2", [0, null, null, null, null, null], true),
+      s("D3", [null, null, 0, null, null, null]),
+      s("C#3", [null, 4, null, null, null, null]),
+      s("C3", [null, 3, null, null, null, null]),
+    ],
+  },
+  {
+    id: "in-the-end",
+    title: "In the End",
+    artist: "Linkin Park",
+    genre: "Nu-Metal",
+    bpm: 105,
+    recommendedPreset: "metal",
+    recommendedTuning: "halfStepDown",
+    steps: [
+      s("E5", [0, 2, 2, null, null, null], false, true),
+      s("E5", [0, 2, 2, null, null, null], true, true),
+      s("G5", [3, 5, 5, null, null, null], false, true),
+      s("G5", [3, 5, 5, null, null, null], true, true),
+      s("D5", [null, 5, 7, 7, null, null], false, true),
+      s("D5", [null, 5, 7, 7, null, null], true, true),
+      s("C5", [null, 3, 5, 5, null, null], false, true),
+      s("C5", [null, 3, 5, 5, null, null], true, true),
+    ],
+  },
+  {
+    id: "numb",
+    title: "Numb",
+    artist: "Linkin Park",
+    genre: "Nu-Metal",
+    bpm: 110,
+    recommendedPreset: "metal",
+    recommendedTuning: "standard",
+    steps: [
+      s("F#5", [2, 4, 4, null, null, null], false, true),
+      s("F#5", [2, 4, 4, null, null, null], true, true),
+      s("D5", [null, 5, 7, 7, null, null], false, true),
+      s("D5", [null, 5, 7, 7, null, null], true, true),
+      s("A5", [5, 7, 7, null, null, null], false, true),
+      s("A5", [5, 7, 7, null, null, null], true, true),
+      s("E5", [0, 2, 2, null, null, null], false, true),
+      s("E5", [0, 2, 2, null, null, null], true, true),
+    ],
+  },
+  {
+    id: "break-stuff",
+    title: "Break Stuff",
+    artist: "Limp Bizkit",
+    genre: "Nu-Metal",
+    bpm: 108,
+    recommendedPreset: "metal",
+    recommendedTuning: "dropC",
+    steps: [
+      s("F#5", [4, 4, 4, null, null, null], false, true),
+      s("G5", [5, 5, 5, null, null, null], false, true),
+      s("F#5", [4, 4, 4, null, null, null], true, true),
+      s("C5", [0, 0, 0, null, null, null], true, true),
+      s("F#5", [4, 4, 4, null, null, null], false, true),
+      s("G5", [5, 5, 5, null, null, null], false, true),
+      s("E5", [2, 2, 2, null, null, null], false, true),
+      s("C5", [0, 0, 0, null, null, null], true, true),
+    ],
+  },
+  {
+    id: "killing-in-the-name",
+    title: "Killing in the Name",
+    artist: "Rage Against the Machine",
+    genre: "Nu-Metal",
+    bpm: 89,
+    recommendedPreset: "metal",
+    recommendedTuning: "dropD",
+    steps: [
+      s("D5", [0, 0, 0, null, null, null], false, true),
+      s("D5", [0, 0, 0, null, null, null], true, true),
+      s("Eb3", [null, null, 1, null, null, null]),
+      s("D3", [null, null, 0, null, null, null]),
+      s("C3", [null, 3, null, null, null, null]),
+      s("D5", [0, 0, 0, null, null, null], false, true),
+      s("F5", [3, 3, 3, null, null, null], false, true),
+      s("G5", [5, 5, 5, null, null, null], false, true),
+    ],
+  },
+  {
+    id: "smells-like-teen-spirit",
+    title: "Smells Like Teen Spirit",
+    artist: "Nirvana",
+    genre: "Grunge",
+    bpm: 117,
+    recommendedPreset: "crunch",
+    recommendedTuning: "standard",
+    steps: [
+      s("F5", [1, 3, 3, null, null, null], false, true),
+      s("F5", [1, 3, 3, null, null, null], false, true),
+      s("A#5", [null, 1, 3, 3, null, null], false, true),
+      s("A#5", [null, 1, 3, 3, null, null], true, true),
+      s("G#5", [4, 6, 6, null, null, null], false, true),
+      s("G#5", [4, 6, 6, null, null, null], false, true),
+      s("C#5", [null, 4, 6, 6, null, null], false, true),
+      s("C#5", [null, 4, 6, 6, null, null], true, true),
+    ],
+  },
+  {
+    id: "smoke-on-the-water",
+    title: "Smoke on the Water",
+    artist: "Deep Purple",
+    genre: "Classic Rock",
+    bpm: 112,
+    recommendedPreset: "crunch",
+    recommendedTuning: "standard",
+    steps: [
+      s("G5", [null, null, 0, 0, null, null], false, true),
+      s("A#5", [null, null, 3, 3, null, null], false, true),
+      s("C5", [null, null, 5, 5, null, null], false, true),
+      s("G5", [null, null, 0, 0, null, null], false, true),
+      s("A#5", [null, null, 3, 3, null, null], false, true),
+      s("C#5", [null, null, 6, 6, null, null], false, true),
+      s("C5", [null, null, 5, 5, null, null], false, true),
+      s("G5", [null, null, 0, 0, null, null], false, true),
+      s("A#5", [null, null, 3, 3, null, null], false, true),
+      s("C5", [null, null, 5, 5, null, null], false, true),
+      s("A#5", [null, null, 3, 3, null, null], false, true),
+      s("G5", [null, null, 0, 0, null, null], false, true),
+    ],
+  },
+  {
+    id: "iron-man",
+    title: "Iron Man",
+    artist: "Black Sabbath",
+    genre: "Heavy Metal",
+    bpm: 78,
+    recommendedPreset: "metal",
+    recommendedTuning: "standard",
+    steps: [
+      s("B5", [null, 2, 4, 4, null, null], false, true),
+      s("D5", [null, 5, 7, 7, null, null], false, true),
+      s("D5", [null, 5, 7, 7, null, null], false, true),
+      s("E5", [null, 7, 9, 9, null, null], false, true),
+      s("E5", [null, 7, 9, 9, null, null], false, true),
+      s("G5", [null, 10, 12, 12, null, null], false, true),
+      s("F#5", [null, 9, 11, 11, null, null], false, true),
+      s("G5", [null, 10, 12, 12, null, null], false, true),
+      s("F#5", [null, 9, 11, 11, null, null], false, true),
+      s("D5", [null, 5, 7, 7, null, null], false, true),
+      s("E5", [null, 7, 9, 9, null, null], false, true),
+      s("E5", [null, 7, 9, 9, null, null], false, true),
+    ],
+  },
+  {
+    id: "paranoid",
+    title: "Paranoid",
+    artist: "Black Sabbath",
+    genre: "Heavy Metal",
+    bpm: 163,
+    recommendedPreset: "metal",
+    recommendedTuning: "standard",
+    steps: [
+      s("E5", [null, 7, 9, 9, null, null], false, true),
+      s("E5", [null, 7, 9, 9, null, null], true, true),
+      s("E5", [null, 7, 9, 9, null, null], true, true),
+      s("D5", [null, 5, 7, 7, null, null], false, true),
+      s("D5", [null, 5, 7, 7, null, null], true, true),
+      s("G5", [null, 10, 12, 12, null, null], false, true),
+      s("A5", [null, 12, 14, 14, null, null], false, true),
+      s("D5", [null, 5, 7, 7, null, null], false, true),
+      s("E5", [null, 7, 9, 9, null, null], false, true),
+    ],
+  },
+  {
+    id: "sweet-child-o-mine",
+    title: "Sweet Child O' Mine",
+    artist: "Guns N' Roses",
+    genre: "Classic Rock",
+    bpm: 125,
+    recommendedPreset: "crunch",
+    recommendedTuning: "halfStepDown",
+    steps: [
+      s("D4", [null, null, 12, null, null, null]),
+      s("D5", [null, null, null, null, 15, null]),
+      s("A4", [null, null, null, 14, null, null]),
+      s("G4", [null, null, null, 12, null, null]),
+      s("G5", [null, null, null, null, null, 15]),
+      s("A4", [null, null, null, 14, null, null]),
+      s("F#5", [null, null, null, null, null, 14]),
+      s("A4", [null, null, null, 14, null, null]),
+    ],
+  },
+  {
+    id: "crazy-train",
+    title: "Crazy Train",
+    artist: "Ozzy Osbourne",
+    genre: "Heavy Metal",
+    bpm: 138,
+    recommendedPreset: "metal",
+    recommendedTuning: "standard",
+    steps: [
+      s("F#2", [2, null, null, null, null, null]),
+      s("F#2", [2, null, null, null, null, null]),
+      s("C#3", [null, 4, null, null, null, null]),
+      s("F#2", [2, null, null, null, null, null]),
+      s("D3", [null, 5, null, null, null, null]),
+      s("F#2", [2, null, null, null, null, null]),
+      s("C#3", [null, 4, null, null, null, null]),
+      s("F#2", [2, null, null, null, null, null]),
+      s("B2", [null, 2, null, null, null, null]),
+      s("A2", [null, 0, null, null, null, null]),
+      s("G#2", [4, null, null, null, null, null]),
+      s("A2", [null, 0, null, null, null, null]),
+    ],
+  },
+  {
+    id: "seek-and-destroy",
+    title: "Seek & Destroy",
+    artist: "Metallica",
+    genre: "Heavy Metal",
+    bpm: 141,
+    recommendedPreset: "metal",
+    recommendedTuning: "standard",
+    steps: [
+      s("A2", [null, 0, null, null, null, null], true),
+      s("A2", [null, 0, null, null, null, null], true),
+      s("G3", [null, null, 5, null, null, null]),
+      s("A3", [null, null, 7, null, null, null]),
+      s("A2", [null, 0, null, null, null, null], true),
+      s("A2", [null, 0, null, null, null, null], true),
+      s("A#3", [null, null, 8, null, null, null]),
+      s("A3", [null, null, 7, null, null, null]),
+      s("G3", [null, null, 5, null, null, null]),
+      s("E3", [null, null, 2, null, null, null]),
+      s("G5", [3, 5, 5, null, null, null], false, true),
+      s("A5", [5, 7, 7, null, null, null], false, true),
+    ],
+  },
+  {
+    id: "blasphemous-rumours",
+    title: "Blasphemous Rumours",
+    artist: "Depeche Mode",
+    genre: "Synth Rock",
+    bpm: 96,
+    recommendedPreset: "crunch",
+    recommendedTuning: "standard",
+    steps: [
+      s("F#m", [2, 4, 4, 2, 2, 2]),
+      s("F#m", [2, 4, 4, 2, 2, 2]),
+      s("Bm", [null, 2, 4, 4, 3, 2]),
+      s("C#", [null, 4, 6, 6, 6, 4]),
+      s("D", [null, null, 0, 2, 3, 2]),
+      s("A/C#", [null, 4, 2, 2, 2, 0]),
+      s("Bm", [null, 2, 4, 4, 3, 2]),
+      s("F#m", [2, 4, 4, 2, 2, 2]),
+    ],
+  },
+]);
+
+export function searchGuitarSongs(query: string): ElectricGuitarSong[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...GUITAR_SONGS];
+  const tokens = q.split(/\s+/);
+  return GUITAR_SONGS.filter((song) => {
+    const hay = `${song.title} ${song.artist} ${song.genre}`.toLowerCase();
+    return tokens.every((tok) => hay.includes(tok));
+  });
+}
+
+export type ConvolutedNoteTrigger = {
+  stringIndex: number;
+  fret: number;
+  velocity: number;
+  delayMs: number;
+  palmMute: boolean;
+};
+
+export type ConvolutedStepPlayback = {
+  displayLabel: string;
+  displayFrets: (number | null)[];
+  notes: ConvolutedNoteTrigger[];
+};
+
+/**
+ * Naturally convolutes a song step based on the user's real-time strum velocity,
+ * stroke direction, palm-mute state, and cycle index so repeated runs never sound
+ * mechanically identical while preserving the recognizable hook.
+ */
+export function convoluteSongStep(
+  step: SongEventStep,
+  options: {
+    velocity: number;
+    direction: Stroke;
+    userPalmMuted: boolean;
+    cycleCount: number;
+    stepIndex: number;
+  },
+): ConvolutedStepPlayback {
+  const { velocity, direction, userPalmMuted, cycleCount, stepIndex } = options;
+  const v = clamp(velocity, 0.25, 1.0);
+  const effectivePalmMute = userPalmMuted || Boolean(step.palmMute && v < 0.72);
+  const workingFrets: (number | null)[] = [...step.frets];
+
+  const activeIndices: number[] = [];
+  for (let i = 0; i < 6; i++) {
+    if (workingFrets[i] !== null && workingFrets[i]! >= 0) {
+      activeIndices.push(i);
+    }
+  }
+
+  const seed = ((stepIndex + 1) * 37 + (cycleCount + 1) * 91) % 17;
+
+  if (step.isPower && activeIndices.length >= 2) {
+    const rootIdx = activeIndices[0];
+    const octaveIdx = rootIdx + 2;
+    if (
+      activeIndices.length === 2 &&
+      octaveIdx < 6 &&
+      v > 0.68 &&
+      seed % 3 === 0
+    ) {
+      workingFrets[octaveIdx] = (workingFrets[rootIdx] ?? 0) + 2;
+      activeIndices.push(octaveIdx);
+    } else if (
+      activeIndices.length >= 3 &&
+      effectivePalmMute &&
+      seed % 2 === 0
+    ) {
+      const dropIdx = activeIndices[activeIndices.length - 1];
+      workingFrets[dropIdx] = null;
+      activeIndices.pop();
+    }
+  }
+
+  const ordered =
+    direction === "up" ? [...activeIndices].reverse() : [...activeIndices];
+
+  const baseStaggerMs =
+    ordered.length <= 1
+      ? 0
+      : effectivePalmMute
+        ? 6
+        : v > 0.78
+          ? 9
+          : 16 + (seed % 9);
+
+  const notes: ConvolutedNoteTrigger[] = ordered.map((strIdx, orderPos) => {
+    const fret = workingFrets[strIdx] ?? 0;
+    const microHumanizeMs = orderPos === 0 ? 0 : (seed % 5) - 2;
+    const delayMs = Math.max(0, orderPos * baseStaggerMs + microHumanizeMs);
+    const accent = orderPos === 0 ? 1.0 : clamp(0.84 + ((seed + orderPos) % 4) * 0.04, 0.78, 1.0);
     return {
-      id: `chord-${id}`,
-      title: `${i + 3} · The ${c.label} shape`,
-      body: `${c.shapeHint} Hold it still and clear for two seconds. Bits show index · middle · ring · pinky.`,
-      chord: id,
-      drill: "hold" as Drill,
-      goal: 1,
+      stringIndex: strIdx,
+      fret,
+      velocity: clamp(v * accent, 0.25, 1.0),
+      delayMs,
+      palmMute: effectivePalmMute,
     };
-  }),
-  {
-    id: "first-strum",
-    title: "9 · First strum",
-    body:
-      "Lock the F#m shape, then sweep your pick pinch across the strings. The tip plucks each string it actually " +
-      "crosses — move slowly over one string to pick it alone, or sweep through all six for the full chord. " +
-      "Pointing with just your index finger works too. You need 4 clean strums.",
-    chord: "F#m",
-    drill: "strum",
-    goal: 4,
-  },
-  {
-    id: "changes",
-    title: "10 · Chord changes",
-    body:
-      "Strum F#m twice, change to Bm, strum twice, then C#. The chord only swaps once the new shape is held clearly " +
-      "— that's on purpose, so nothing fires by accident. Any chord counts here, 6 strums to pass.",
-    drill: "strum",
-    goal: 6,
-  },
-  {
-    id: "intro",
-    title: "11 · Play the intro",
-    body:
-      "Start the track and follow the highlighted chord. F#m · F#m · Bm · C#, twice through. Hit the strum on the beat.",
-    drill: "loop",
-    goal: 1,
-  },
-  {
-    id: "full",
-    title: "12 · The whole song",
-    body:
-      "Intro, verse, chorus, outro. The chord you should be on is always shown large at the top. Play along until " +
-      "the loop ends.",
-    drill: "loop",
-    goal: 1,
-  },
-];
+  });
+
+  const displayLabel =
+    effectivePalmMute && !step.label.endsWith(" pm")
+      ? `${step.label} pm`
+      : step.label;
+
+  return {
+    displayLabel,
+    displayFrets: workingFrets,
+    notes,
+  };
+}

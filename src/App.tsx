@@ -16,6 +16,10 @@ import {
 } from "./lib/audio";
 import type { Handedness, Side } from "./lib/gestures";
 import { TUNINGS, type ConfirmedChord, type TuningId } from "./lib/music";
+import {
+  searchGuitarSongs,
+  type ElectricGuitarSong,
+} from "./lib/song";
 
 function loadSavedHandedness(): Handedness | null {
   try {
@@ -90,10 +94,9 @@ function InstructionsGlassSheet({ onClose }: { onClose: () => void }) {
       </div>
 
       <p className="font-ny-medium mb-3 text-[13px] leading-relaxed text-white/80">
-        Perform on a full-scale 3D electric rig using live camera tracking or instant mouse and keyboard controls.
+        Perform on a full-scale 3D electric rig using live camera tracking, song free-strum mode, or mouse and keyboard controls.
       </p>
 
-      {/* Interactive Mode Segmented Pill */}
       <div className="preset-group mb-3.5" role="tablist" aria-label="Instruction mode">
         <button
           type="button"
@@ -120,7 +123,7 @@ function InstructionsGlassSheet({ onClose }: { onClose: () => void }) {
           className={`preset-btn${tab === "gestures" ? " is-active" : ""}`}
           onClick={() => setTab("gestures")}
         >
-          Chugs &amp; Mute
+          Song &amp; Mute
         </button>
       </div>
 
@@ -141,7 +144,7 @@ function InstructionsGlassSheet({ onClose }: { onClose: () => void }) {
           <div className="rounded-2xl border border-white/15 bg-white/6 p-3">
             <div className="font-ny-medium text-[13.5px] text-white">3. Sweep Across Strings</div>
             <p className="mt-1 text-[11.5px] text-white/65">
-              Sweep your strumming hand vertically through the strings—faster sweeps drive harder pick attack and tube saturation.
+              Sweep your strumming hand vertically or diagonally across the strings—fast wrist flicks and downstrokes trigger immediately.
             </p>
           </div>
         </div>
@@ -152,7 +155,7 @@ function InstructionsGlassSheet({ onClose }: { onClose: () => void }) {
           <div className="rounded-2xl border border-white/15 bg-white/6 p-3">
             <div className="font-ny-medium text-[13.5px] text-white">Click &amp; Drag Across Strings</div>
             <p className="mt-1 text-[11.5px] text-white/65">
-              No camera needed—click and drag vertically across any of the 6 3D strings on stage to strum downstrokes or upstrokes immediately.
+              No camera needed—click and drag across any of the 6 3D strings on stage to strum downstrokes or upstrokes immediately.
             </p>
           </div>
           <div className="rounded-2xl border border-white/15 bg-white/6 p-3">
@@ -167,15 +170,15 @@ function InstructionsGlassSheet({ onClose }: { onClose: () => void }) {
       {tab === "gestures" && (
         <div className="space-y-2.5 text-[12px] leading-relaxed text-white/85">
           <div className="rounded-2xl border border-white/15 bg-white/6 p-3">
-            <div className="font-ny-medium text-[13.5px] text-white">Flat Palm Mute (Chug)</div>
+            <div className="font-ny-medium text-[13.5px] text-white">Free-Strum Song Search</div>
             <p className="mt-1 text-[11.5px] text-white/65">
-              Rest a flat, closed-finger hand near the bridge to engage tight 90 ms palm-muted chugs with 125 Hz cabinet thump.
+              Pick any song from the top search bar—every strum advances one note or chord of that riff regardless of fretting shape.
             </p>
           </div>
           <div className="rounded-2xl border border-white/15 bg-white/6 p-3">
-            <div className="font-ny-medium text-[13.5px] text-white">Closed Fist Immediate Choke</div>
+            <div className="font-ny-medium text-[13.5px] text-white">Flat Palm Mute &amp; Closed Fist Choke</div>
             <p className="mt-1 text-[11.5px] text-white/65">
-              Close either hand into a fist to choke all ringing strings to dead silence in 20 ms.
+              Rest a flat hand near the bridge for tight 125 Hz chugs, or close into a fist to choke all strings to dead silence.
             </p>
           </div>
         </div>
@@ -355,7 +358,16 @@ export default function App() {
     calibrating: false,
   });
   const [previewChord, setPreviewChord] = useState<PreviewChord>(null);
+
+  const [songQuery, setSongQuery] = useState("");
+  const [songDropdownOpen, setSongDropdownOpen] = useState(false);
+  const [selectedSong, setSelectedSong] = useState<ElectricGuitarSong | null>(null);
+  const [songProgress, setSongProgress] = useState<{ step: number; total: number; label: string } | null>(null);
+
   const tuningDropdownRef = useRef<HTMLDivElement>(null);
+  const songSearchRef = useRef<HTMLDivElement>(null);
+
+  const filteredSongs = searchGuitarSongs(songQuery);
 
   useEffect(() => {
     const unsub = guitarEngine.subscribe(setAudioState);
@@ -372,6 +384,9 @@ export default function App() {
     const onDocClick = (ev: MouseEvent) => {
       if (tuningDropdownRef.current && !tuningDropdownRef.current.contains(ev.target as Node)) {
         setTuningMenuOpen(false);
+      }
+      if (songSearchRef.current && !songSearchRef.current.contains(ev.target as Node)) {
+        setSongDropdownOpen(false);
       }
     };
     window.addEventListener("storage", onStorage);
@@ -413,6 +428,24 @@ export default function App() {
   const onSongChordMatch = useCallback((_chord: ConfirmedChord | null) => {}, []);
   const onRoles = useCallback((_fret: Side | null, _strum: Side | null) => {}, []);
   const onStrum = useCallback((_chordName: string | null, _stroke: Stroke, _intensity: number) => {}, []);
+  const onSongProgress = useCallback((step: number, total: number, label: string) => {
+    setSongProgress({ step, total, label });
+  }, []);
+
+  const handleSelectSong = (song: ElectricGuitarSong) => {
+    void guitarEngine.unlock();
+    guitarEngine.setPreset(song.recommendedPreset);
+    guitarEngine.setTuning(song.recommendedTuning);
+    setSelectedSong(song);
+    setSongQuery("");
+    setSongDropdownOpen(false);
+  };
+
+  const handleClearSong = () => {
+    setSelectedSong(null);
+    setSongProgress(null);
+    setConfirmedChord(null);
+  };
 
   const handleFlipHands = () => {
     const next: Handedness = (handedness ?? "right") === "right" ? "left" : "right";
@@ -488,7 +521,7 @@ export default function App() {
         ? "Left-handed · R fret / L strum"
         : "Auto-detect on first chord";
 
-  const showChordHud = cameraOn || confirmedChord !== null;
+  const showChordHud = cameraOn || confirmedChord !== null || selectedSong !== null;
   const activeNotesLabel = confirmedChord
     ? confirmedChord.strings
         .filter((s) => !s.muted && s.note)
@@ -509,6 +542,8 @@ export default function App() {
           handedness={handedness}
           onHandedness={onHandedness}
           previewChord={previewChord}
+          selectedSong={selectedSong}
+          onSongProgress={onSongProgress}
           recalibrate={recalibrate}
           onChord={onChord}
           onSongChordMatch={onSongChordMatch}
@@ -522,13 +557,15 @@ export default function App() {
             <span className="chord-hud-label">
               {specialGesture === "mute"
                 ? "Gesture"
-                : confirmedChord?.isBarreChord
-                  ? `Barre · Fret ${confirmedChord.barreFret}`
-                  : confirmedChord
-                    ? confirmedChord.fretPosition > 0
-                      ? `Fret ${confirmedChord.fretPosition}`
-                      : "Open Position"
-                    : "Chord"}
+                : selectedSong
+                  ? "Song Riff"
+                  : confirmedChord?.isBarreChord
+                    ? `Barre · Fret ${confirmedChord.barreFret}`
+                    : confirmedChord
+                      ? confirmedChord.fretPosition > 0
+                        ? `Fret ${confirmedChord.fretPosition}`
+                        : "Open Position"
+                      : "Chord"}
             </span>
             <span
               className={`chord-hud-name${
@@ -547,12 +584,113 @@ export default function App() {
             </span>
             {confirmedChord && (
               <span className="chord-hud-meta">
-                {Math.round(confirmedChord.confidence * 100)}%
+                {selectedSong && songProgress
+                  ? `Step ${songProgress.step}/${songProgress.total}`
+                  : `${Math.round(confirmedChord.confidence * 100)}%`}
                 {activeNotesLabel ? ` · ${activeNotesLabel}` : ""}
               </span>
             )}
           </div>
         )}
+
+        {/* Top-Center Apple Liquid Glass Song Search Pill */}
+        <div
+          ref={songSearchRef}
+          className="pointer-events-auto absolute top-4 left-1/2 z-20 w-[min(360px,calc(100vw-340px))] -translate-x-1/2"
+        >
+          {selectedSong ? (
+            <div className="liquid-glass flex h-11 items-center justify-between gap-2 rounded-full px-4">
+              <div className="min-w-0">
+                <div className="font-ny-medium truncate text-[13px] text-white">
+                  {selectedSong.title}
+                  <span className="ml-1.5 font-sans text-[11px] font-normal text-white/55">
+                    · {selectedSong.artist}
+                  </span>
+                </div>
+                {songProgress && (
+                  <div className="truncate text-[10px] text-[#2997ff] tabular-nums">
+                    Step {songProgress.step}/{songProgress.total} · Next: {songProgress.label}
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={handleClearSong}
+                className="glass-pill-btn shrink-0 py-1! px-2.5! text-[10.5px]!"
+              >
+                Exit
+              </button>
+            </div>
+          ) : (
+            <div className="relative">
+              <div className="liquid-glass flex h-11 items-center gap-2.5 rounded-full px-4">
+                <svg
+                  viewBox="0 0 18 18"
+                  className="h-3.5 w-3.5 shrink-0 text-white/55"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.75"
+                  strokeLinecap="round"
+                >
+                  <circle cx="8" cy="8" r="5.25" />
+                  <path d="m12 12 3.5 3.5" />
+                </svg>
+                <input
+                  type="text"
+                  value={songQuery}
+                  onFocus={() => setSongDropdownOpen(true)}
+                  onChange={(e) => {
+                    setSongQuery(e.target.value);
+                    setSongDropdownOpen(true);
+                  }}
+                  placeholder="Search electric guitar songs & riffs…"
+                  aria-label="Search electric guitar songs"
+                  className="w-full bg-transparent text-[13px] text-white placeholder-white/45 focus:outline-none"
+                />
+                {songQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSongQuery("")}
+                    className="text-[11px] text-white/55 hover:text-white"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+
+              {songDropdownOpen && (
+                <div className="liquid-glass-elevated mt-2 max-h-72 overflow-y-auto rounded-2xl p-1.5">
+                  {filteredSongs.length === 0 ? (
+                    <div className="px-3 py-3 text-center text-[12px] text-white/55">
+                      No matching riffs found
+                    </div>
+                  ) : (
+                    filteredSongs.map((song) => (
+                      <button
+                        key={song.id}
+                        type="button"
+                        onClick={() => handleSelectSong(song)}
+                        className="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left transition hover:bg-white/10"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-ny-medium truncate text-[13px] text-white">
+                            {song.title}
+                          </div>
+                          <div className="truncate text-[11px] text-white/55">
+                            {song.artist} · {song.genre}
+                          </div>
+                        </div>
+                        <span className="shrink-0 rounded-full bg-[#0066cc]/35 px-2.5 py-0.5 text-[10px] font-semibold text-[#2997ff]">
+                          {song.recommendedPreset}
+                        </span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
 
         {!audioState.audioUnlocked && (
           <div className="sound-unlock-overlay">
