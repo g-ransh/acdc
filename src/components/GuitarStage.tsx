@@ -148,6 +148,54 @@ function buildRuntimeGeometry(resolutionScale: number) {
 
 type RuntimeGeometry = ReturnType<typeof buildRuntimeGeometry>;
 
+// ── Quick Keyboard Chord Bank (Keys 1–8; frets ordered [E2, A2, D3, G3, B3, E4]) ──
+export type QuickChordPreset = {
+  keyNum: number;
+  name: string;
+  frets: readonly (number | null)[];
+  fretPosition: number;
+  isBarreChord?: boolean;
+  barreFret?: number | null;
+};
+
+export const QUICK_CHORD_BANK: readonly QuickChordPreset[] = Object.freeze([
+  { keyNum: 1, name: "E5", frets: [0, 2, 2, null, null, null], fretPosition: 1 },
+  { keyNum: 2, name: "G5", frets: [3, 5, 5, null, null, null], fretPosition: 3 },
+  { keyNum: 3, name: "A5", frets: [5, 7, 7, null, null, null], fretPosition: 5 },
+  { keyNum: 4, name: "D5", frets: [null, 5, 7, 7, null, null], fretPosition: 5 },
+  { keyNum: 5, name: "C5", frets: [null, 3, 5, 5, null, null], fretPosition: 3 },
+  { keyNum: 6, name: "Em", frets: [0, 2, 2, 0, 0, 0], fretPosition: 1 },
+  { keyNum: 7, name: "Am", frets: [null, 0, 2, 2, 1, 0], fretPosition: 1 },
+  { keyNum: 8, name: "G", frets: [3, 2, 0, 0, 3, 3], fretPosition: 1 },
+]);
+
+function computeFingerNumbers(chord: ConfirmedChord): Map<number, number> {
+  const map = new Map<number, number>();
+  const fretted = chord.strings
+    .filter((cs) => !cs.muted && cs.fret > 0)
+    .sort((a, b) => (a.fret !== b.fret ? a.fret - b.fret : a.stringIndex - b.stringIndex));
+
+  let nextFinger = 1;
+  if (chord.isBarreChord && chord.barreFret !== null) {
+    for (const cs of fretted) {
+      if (cs.fret === chord.barreFret) map.set(cs.stringIndex, 1);
+    }
+    nextFinger = 2;
+  }
+
+  let lastFret = -1;
+  for (const cs of fretted) {
+    if (map.has(cs.stringIndex)) continue;
+    if (lastFret !== -1 && cs.fret > lastFret && nextFinger < 4) {
+      nextFinger += 1;
+    }
+    map.set(cs.stringIndex, Math.min(4, nextFinger));
+    lastFret = cs.fret;
+    if (nextFinger < 4) nextFinger += 1;
+  }
+  return map;
+}
+
 // Reference hardware X positions (at 1280px ref, scaled strictly by `rs`)
 const REF_BRIDGE_X = 608;
 const REF_TAILPIECE_X = 656;
@@ -379,7 +427,6 @@ function createStudioEnvTexture(renderer: THREE.WebGLRenderer): THREE.Texture {
   envCanvas.height = 256;
   const ctx = envCanvas.getContext("2d")!;
 
-  // Rich studio gradient backdrop so metals & clearcoat never reflect pure black
   const bg = ctx.createLinearGradient(0, 0, 0, 256);
   bg.addColorStop(0, "#505a6e");
   bg.addColorStop(0.45, "#2b303d");
@@ -388,19 +435,16 @@ function createStudioEnvTexture(renderer: THREE.WebGLRenderer): THREE.Texture {
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, 512, 256);
 
-  // Overhead studio softbox panels (creates crisp metallic & clearcoat highlights)
   ctx.fillStyle = "#ffffff";
   ctx.fillRect(60, 18, 160, 44);
   ctx.fillRect(290, 22, 150, 38);
 
-  // Warm side rim softbox
   const warm = ctx.createLinearGradient(0, 80, 0, 180);
   warm.addColorStop(0, "rgba(255, 226, 188, 0.9)");
   warm.addColorStop(1, "rgba(255, 195, 130, 0.15)");
   ctx.fillStyle = warm;
   ctx.fillRect(18, 86, 68, 92);
 
-  // Cool blue-white rim highlight
   const cool = ctx.createLinearGradient(0, 70, 0, 190);
   cool.addColorStop(0, "rgba(180, 215, 255, 0.95)");
   cool.addColorStop(1, "rgba(120, 170, 240, 0.2)");
@@ -491,13 +535,11 @@ function createGuitar3DScene(canvas3D: HTMLCanvasElement): Guitar3DScene {
   const rosewoodTex = createRosewoodTexture();
   scene.environment = envTex;
 
-  // True 3D PerspectiveCamera calibrated so z = 0 matches screen pixels 1:1
   const fovDeg = 32;
   const camera = new THREE.PerspectiveCamera(fovDeg, 16 / 9, 20, 5000);
   camera.position.set(640, 360, 1200);
   camera.lookAt(640, 360, 0);
 
-  // Studio 3-point + rim lighting so carved body bevels, chrome & rosewood pop
   const hemiLight = new THREE.HemisphereLight(0xf4f8ff, 0x262936, 1.45);
   scene.add(hemiLight);
 
@@ -522,13 +564,11 @@ function createGuitar3DScene(canvas3D: HTMLCanvasElement): Guitar3DScene {
   const stringGroup = new THREE.Group();
   tiltGroup.add(stringGroup);
 
-  // Build 6 dynamic 3D vibrating metallic strings + high-speed motion-blur ghost strings
   const baseGeom1280 = buildRuntimeGeometry(1);
   const segs = 40;
   const stringZ = GLB_STRING_Z * GLB_UNIT_TO_REF_PX;
 
   for (let i = 0; i < STRINGS; i++) {
-    // Convert screen-down Y to Three.js +Y-up space (-stringPixelY)
     const syWorld = -baseGeom1280.stringPixelY[i];
     const tuner = REF_TUNER_POSTS[i];
     const tunerYWorld = -tuner.y;
@@ -568,7 +608,6 @@ function createGuitar3DScene(canvas3D: HTMLCanvasElement): Guitar3DScene {
     basePos.set(posAttr.array);
     const neckMesh = new THREE.Mesh(baseGeo, mat);
 
-    // Opposite-phase motion-blur ghost tube (gives authentic physical vibrating string shimmer!)
     const ghostGeo = new THREE.TubeGeometry(neckCurve, segs, radius * 1.45, 6, false);
     const ghostMesh = new THREE.Mesh(ghostGeo, ghostMat);
 
@@ -607,12 +646,10 @@ function createGuitar3DScene(canvas3D: HTMLCanvasElement): Guitar3DScene {
       if (!state.modelReady) return false;
 
       const totalScale = scale * geom.rs;
-      // Convert 2D canvas origin (Y-down) to Three.js world (Y-up)
       rootGroup.position.set(origin.x, viewH - origin.y, 0);
       rootGroup.rotation.z = -drawAngle;
       rootGroup.scale.set(totalScale, totalScale, totalScale);
 
-      // Rich 3D perspective tilt so carved body contours, fret wires & bridge depth pop
       const flipped = Math.cos(drawAngle) < 0;
       const targetTiltX = (flipped ? -0.22 : 0.22) + (isPalmMuted ? 0.05 : 0);
       const targetTiltY = -Math.sin(drawAngle) * 0.24 - 0.08;
@@ -651,14 +688,13 @@ function createGuitar3DScene(canvas3D: HTMLCanvasElement): Guitar3DScene {
           const wave2 = ampRef * 0.35 * Math.sin(omega * 2.0 + 0.7);
           const energy = clamp(1 - elapsed / st.decayRate, 0, 1);
 
-          // Realistic metallic glint + subtle warm vibration shimmer (not a neon block)
           s3d.mat.emissiveIntensity = energy * 0.42;
           s3d.ghostMat.opacity = energy * 0.34;
 
           for (let v = 0; v < arr.length; v += 3) {
             const vx = base[v];
             const u = clamp(vx / REF_BRIDGE_X, 0, 1);
-            const env = Math.sin(Math.PI * u); // anchored at nut (0) and bridge (REF_BRIDGE_X)
+            const env = Math.sin(Math.PI * u);
             const dispY = (wave + wave2) * env;
             const dispZ = Math.abs(wave) * 0.45 * env;
 
@@ -666,7 +702,6 @@ function createGuitar3DScene(canvas3D: HTMLCanvasElement): Guitar3DScene {
             arr[v + 1] = base[v + 1] + dispY;
             arr[v + 2] = base[v + 2] + dispZ;
 
-            // Opposite-phase ghost envelope for authentic physical string vibration blur
             ghostArr[v] = vx;
             ghostArr[v + 1] = base[v + 1] - dispY * 0.85;
             ghostArr[v + 2] = base[v + 2] + dispZ * 0.6;
@@ -702,7 +737,6 @@ function createGuitar3DScene(canvas3D: HTMLCanvasElement): Guitar3DScene {
     },
   };
 
-  // Load /models/guitar.glb asynchronously with upgraded clearcoat & metallic PBR materials
   const loader = new GLTFLoader();
   loader.load(
     GUITAR_GLB_URL,
@@ -759,7 +793,6 @@ function createGuitar3DScene(canvas3D: HTMLCanvasElement): Guitar3DScene {
       model.traverse((obj) => {
         if (!(obj instanceof THREE.Mesh)) return;
         const nameLower = obj.name.toLowerCase();
-        // Hide static GLB strings — replaced by our 6 real-time vibrating 3D strings
         if (nameLower.startsWith("string 0")) {
           obj.visible = false;
           return;
@@ -782,7 +815,6 @@ function createGuitar3DScene(canvas3D: HTMLCanvasElement): Guitar3DScene {
         }
       });
 
-      // Align GLB (+Y = headstock, +Z = front) into Three.js world space (+Y up, +Z toward viewer)
       const glbHolder = new THREE.Group();
       glbHolder.rotation.set(0, 0, Math.PI / 2);
       glbHolder.scale.set(GLB_UNIT_TO_REF_PX, GLB_UNIT_TO_REF_PX, GLB_UNIT_TO_REF_PX);
@@ -840,13 +872,11 @@ function buildForegroundHandsPath(
 ) {
   ctx.beginPath();
 
-  // 1) Strumming hand: ENTIRE hand + fingers + forearm cuff sits IN FRONT of guitar body & strings
   if (strumLm && strumLm.length >= 21) {
     const rFinger = Math.max(7, strumScale * 0.115);
     const rThumb = Math.max(8, strumScale * 0.135);
     const rWrist = Math.max(18, strumScale * 0.28);
 
-    // Palm polygon padded outward
     const palmIdx = [0, 1, 2, 5, 9, 13, 17] as const;
     let cx = 0;
     let cy = 0;
@@ -870,14 +900,12 @@ function buildForegroundHandsPath(
     });
     ctx.closePath();
 
-    // All 5 fingers + forearm cuff extending past wrist
     traceHandCapsule(ctx, strumLm, [1, 2, 3, 4], rThumb);
     traceHandCapsule(ctx, strumLm, [5, 6, 7, 8], rFinger);
     traceHandCapsule(ctx, strumLm, [9, 10, 11, 12], rFinger);
     traceHandCapsule(ctx, strumLm, [13, 14, 15, 16], rFinger * 0.95);
     traceHandCapsule(ctx, strumLm, [17, 18, 19, 20], rFinger * 0.88);
 
-    // Wrist & forearm cuff (extrapolate away from middle MCP 9 -> wrist 0)
     const w = strumLm[0];
     const m9 = strumLm[9];
     const fdx = w.x - m9.x;
@@ -890,8 +918,6 @@ function buildForegroundHandsPath(
     traceHandCapsule(ctx, [w, cuffEnd], [0, 1], rWrist);
   }
 
-  // 2) Fretting hand: ONLY distal/middle phalanges (PIP -> DIP -> TIP) curl OVER front of fretboard,
-  //    while palm & thumb stay BEHIND the 3D guitar neck!
   if (fretLm && fretLm.length >= 21) {
     const rTip = Math.max(6.5, fretScale * 0.11);
     traceHandCapsule(ctx, fretLm, [6, 7, 8], rTip);
@@ -928,9 +954,21 @@ export default function GuitarStage(props: StageProps) {
   const cancelCalibRef = useRef<(() => void) | null>(null);
   const recalHandledRef = useRef<number>(props.recalibrate);
 
+  // Manual 1–8 keyboard chord & pointer-drag strumming refs
+  const manualPresetRef = useRef<QuickChordPreset | null>(null);
+  const manualChordRef = useRef<ConfirmedChord | null>(null);
+  const selectQuickChordRef = useRef<((preset: QuickChordPreset | null) => void) | null>(null);
+  const pointerStrumHandlerRef = useRef<{
+    onDown: (clientX: number, clientY: number) => void;
+    onMove: (clientX: number, clientY: number) => void;
+    onUp: () => void;
+  } | null>(null);
+
   const [status, setStatus] = useState("");
   const [muteLabel, setMuteLabel] = useState<string | null>(null);
   const [calibrated, setCalibrated] = useState(() => guitarStateRef.current!.calibrated);
+  const [selectedQuickKey, setSelectedQuickKey] = useState<number | null>(null);
+  const [hudChord, setHudChord] = useState<ConfirmedChord | null>(null);
   const [calibUI, setCalibUI] = useState<CalibrationUI>({
     active: false,
     secondsLeft: 3,
@@ -956,6 +994,38 @@ export default function GuitarStage(props: StageProps) {
       locked: gs.calibrated,
       calibrating: false,
     });
+  }, []);
+
+  // Keyboard shortcuts 1–8 for quick chord bank (0 / Escape clears manual override)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (e.key >= "1" && e.key <= "8") {
+        const idx = Number(e.key) - 1;
+        const preset = QUICK_CHORD_BANK[idx];
+        if (preset) {
+          e.preventDefault();
+          selectQuickChordRef.current?.(preset);
+        }
+      } else if (e.key === "0" || e.key === "Escape") {
+        if (manualPresetRef.current !== null) {
+          selectQuickChordRef.current?.(null);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
   // Subscribe directly to Tone.js engine pluck & mute events
@@ -999,10 +1069,8 @@ export default function GuitarStage(props: StageProps) {
     const gHand = handMaskCanvas.getContext("2d")!;
     const guitarState = guitarStateRef.current!;
 
-    // 3D WebGL guitar scene (True PerspectiveCamera + studio reflections)
     const guitar3D = createGuitar3DScene(webglCanvas);
 
-    // Pre-baked palm-mute bridge glow
     const palmGlowCanvas = document.createElement("canvas");
     let palmGlowRs = -1;
 
@@ -1090,8 +1158,49 @@ export default function GuitarStage(props: StageProps) {
           : "NONE";
       if (!force && sig === lastChordEmitSig) return;
       lastChordEmitSig = sig;
+      setHudChord(chord);
       propsRef.current.onChord(chord, special);
       propsRef.current.onSongChordMatch?.(chord);
+    }
+
+    function buildQuickChord(preset: QuickChordPreset): ConfirmedChord {
+      return buildChordOutput(
+        {
+          name: preset.name,
+          frets: [...preset.frets],
+          fretPosition: preset.fretPosition,
+          isBarreChord: Boolean(preset.isBarreChord),
+          barreFret: preset.barreFret ?? null,
+          confidence: 1,
+        },
+        geom.fretPositions,
+        geom.stringPixelY,
+        baseNotes,
+        palmMuteActive,
+      );
+    }
+
+    selectQuickChordRef.current = (preset: QuickChordPreset | null) => {
+      manualPresetRef.current = preset;
+      setSelectedQuickKey(preset ? preset.keyNum : null);
+      if (preset) {
+        const built = buildQuickChord(preset);
+        if (manualChordRef.current && manualChordRef.current.name !== built.name) {
+          prevConfirmedChord = manualChordRef.current;
+          chordChangedAt = performance.now();
+        }
+        manualChordRef.current = built;
+        emitChord(built, null, true);
+      } else {
+        manualChordRef.current = null;
+        emitChord(confirmedEntry?.chord ?? null, null, true);
+      }
+    };
+
+    // Rehydrate active manual chord if one was already selected before camera toggle
+    if (manualPresetRef.current) {
+      manualChordRef.current = buildQuickChord(manualPresetRef.current);
+      emitChord(manualChordRef.current, null, true);
     }
 
     function syncTuningIfChanged() {
@@ -1100,12 +1209,18 @@ export default function GuitarStage(props: StageProps) {
       if (engState.tuningId === activeTuningId) return;
       activeTuningId = engState.tuningId;
       baseNotes = [...eng.getBaseNotes()];
+      if (manualPresetRef.current) {
+        manualChordRef.current = buildQuickChord(manualPresetRef.current);
+        emitChord(manualChordRef.current, null, true);
+      }
       if (confirmedEntry) {
         confirmedEntry = {
           ...confirmedEntry,
           chord: recomputeChordForTuning(confirmedEntry.chord, baseNotes, confirmedEntry.naming),
         };
-        emitChord(confirmedEntry.chord, null, true);
+        if (!manualChordRef.current) {
+          emitChord(confirmedEntry.chord, null, true);
+        }
       }
       pendingChord = null;
     }
@@ -1118,6 +1233,13 @@ export default function GuitarStage(props: StageProps) {
         palmMuteActive = combined;
         palmMuteRef.current = combined;
         propsRef.current.engine.setPalmMute(combined);
+        if (manualChordRef.current) {
+          const renamedManual = withPalmMuteName(manualChordRef.current.name, combined);
+          if (renamedManual !== manualChordRef.current.name) {
+            manualChordRef.current = { ...manualChordRef.current, name: renamedManual };
+            emitChord(manualChordRef.current, null, true);
+          }
+        }
         if (confirmedEntry) {
           const renamed = withPalmMuteName(confirmedEntry.chord.name, combined);
           if (renamed !== confirmedEntry.chord.name) {
@@ -1125,7 +1247,9 @@ export default function GuitarStage(props: StageProps) {
               ...confirmedEntry,
               chord: { ...confirmedEntry.chord, name: renamed },
             };
-            emitChord(confirmedEntry.chord, null, true);
+            if (!manualChordRef.current) {
+              emitChord(confirmedEntry.chord, null, true);
+            }
           }
         }
       }
@@ -1280,6 +1404,10 @@ export default function GuitarStage(props: StageProps) {
         geom = buildRuntimeGeometry(Math.max(320, W) / REF_CANVAS_WIDTH);
         localSpacingRef.current = geom.G.STRING_SPACING_PX;
         guitar3D.syncSize(W, H, dpr);
+        if (manualPresetRef.current) {
+          manualChordRef.current = buildQuickChord(manualPresetRef.current);
+          emitChord(manualChordRef.current, null, true);
+        }
         reportNeck();
       } else if (widthChanged || dprChanged) {
         if (guitarState.poseInitialized && prevLogicalW > 0 && prevLogicalH > 0) {
@@ -1292,12 +1420,22 @@ export default function GuitarStage(props: StageProps) {
         geom = buildRuntimeGeometry(Math.max(320, W) / REF_CANVAS_WIDTH);
         localSpacingRef.current = geom.G.STRING_SPACING_PX;
         guitar3D.syncSize(W, H, dpr);
+        if (manualChordRef.current) {
+          manualChordRef.current = rebindChordCoordinates(
+            manualChordRef.current,
+            geom.fretPositions,
+            geom.stringPixelY,
+          );
+          emitChord(manualChordRef.current, null, true);
+        }
         if (confirmedEntry) {
           confirmedEntry = {
             ...confirmedEntry,
             chord: rebindChordCoordinates(confirmedEntry.chord, geom.fretPositions, geom.stringPixelY),
           };
-          emitChord(confirmedEntry.chord, null, true);
+          if (!manualChordRef.current) {
+            emitChord(confirmedEntry.chord, null, true);
+          }
         }
 
         if (widthChanged) {
@@ -1329,13 +1467,28 @@ export default function GuitarStage(props: StageProps) {
       };
     }
 
+    function getCurrentPose(W: number, H: number) {
+      const p = propsRef.current;
+      const useLivePose = p.active && guitarState.poseInitialized;
+      const scale = guitarState.scale;
+      const silhouetteCenterX = (geom.G.TOTAL_LENGTH_PX - geom.G.HEADSTOCK_LENGTH_PX) * 0.5;
+      const drawAngle = useLivePose ? guitarState.angle : -0.07;
+      const origin = useLivePose
+        ? liveOrigin()
+        : {
+            x: W * 0.5 - (silhouetteCenterX - geom.G.NECK_LENGTH_PX * 0.5) * scale * Math.cos(drawAngle),
+            y: H * 0.54 - (silhouetteCenterX - geom.G.NECK_LENGTH_PX * 0.5) * scale * Math.sin(drawAngle),
+          };
+      return { origin, drawAngle, scale };
+    }
+
     function screenToLocal(px: number, py: number): Pt {
-      const origin = liveOrigin();
+      const { origin, drawAngle, scale } = getCurrentPose(cachedW, cachedH);
       const dx = px - origin.x;
       const dy = py - origin.y;
-      const cosA = Math.cos(guitarState.angle);
-      const sinA = Math.sin(guitarState.angle);
-      const invScale = 1 / Math.max(1e-4, guitarState.scale);
+      const cosA = Math.cos(drawAngle);
+      const sinA = Math.sin(drawAngle);
+      const invScale = 1 / Math.max(1e-4, scale);
       const u = (cosA * dx + sinA * dy) * invScale;
       const v = (-sinA * dx + cosA * dy) * invScale;
       return { x: u + geom.G.NECK_LENGTH_PX * 0.5, y: v };
@@ -1349,7 +1502,7 @@ export default function GuitarStage(props: StageProps) {
       fretZone = null;
       fretMuteFired = false;
       syncPalmMute(false, strumPalmMuteActive);
-      emitChord(null, null);
+      emitChord(manualChordRef.current ?? null, null);
     }
 
     function triggerLocalPluck(stringIndex: number, velocity: number, isPalmMuted: boolean, now: number) {
@@ -1490,8 +1643,9 @@ export default function GuitarStage(props: StageProps) {
         confirmedEntry = null;
       }
 
-      if (confirmedEntry) {
-        emitChord(confirmedEntry.chord, null);
+      const effectiveChord = manualChordRef.current ?? confirmedEntry?.chord ?? null;
+      if (effectiveChord) {
+        emitChord(effectiveChord, null);
       } else if (now < fretMuteUntil) {
         emitChord(null, "mute");
       } else {
@@ -1500,60 +1654,210 @@ export default function GuitarStage(props: StageProps) {
       return false;
     }
 
+    // ── Shared String Crossing & Pluck Pipeline (Camera + Mouse/Trackpad Drag) ──
+    function getStringHitBounds(stringIndex: number) {
+      const stringHitPadding = geom.G.STRING_SPACING_PX * STRING_HIT_PADDING_RATIO;
+      const centerY = geom.stringPixelY[stringIndex];
+      return {
+        top: centerY - stringHitPadding,
+        bottom: centerY + stringHitPadding,
+        center: centerY,
+      };
+    }
+
+    function getStrummedStrings(localY_prev: number, localY_curr: number, dt: number, now: number) {
+      const hits: Array<{ stringIndex: number; direction: Stroke; crossingTimeMs: number }> = [];
+      const denom = localY_curr - localY_prev;
+      for (let i = 0; i < STRINGS; i++) {
+        const bounds = getStringHitBounds(i);
+        const minY = Math.min(localY_prev, localY_curr);
+        const maxY = Math.max(localY_prev, localY_curr);
+        if (maxY < bounds.top || minY > bounds.bottom) continue;
+        const crossedDown = localY_prev < bounds.center && localY_curr >= bounds.center;
+        const crossedUp = localY_prev > bounds.center && localY_curr <= bounds.center;
+        if (crossedDown || crossedUp) {
+          const t = denom !== 0 ? clamp((bounds.center - localY_prev) / denom, 0, 1) : 1;
+          const crossingTimeMs = now - (1 - t) * dt;
+          hits.push({
+            stringIndex: i,
+            direction: crossedDown ? "down" : "up",
+            crossingTimeMs,
+          });
+        }
+      }
+      return hits;
+    }
+
+    function playStringWithEngine(
+      cs: ConfirmedChord["strings"][number],
+      intensity: number,
+      stroke: Stroke,
+      now: number,
+      audioTime?: number,
+    ) {
+      const eng = propsRef.current.engine;
+      if (eng.getState().samplerReady) {
+        eng.pluckString(cs.stringIndex, cs.fret, intensity, stroke, audioTime);
+      } else {
+        triggerLocalPluck(cs.stringIndex, intensity, palmMuteActive, now);
+      }
+    }
+
+    // ── Pointer / Mouse Drag Strumming across geom.stringPixelY[] ────────────
+    let pointerTracker: {
+      prevX: number;
+      prevY: number;
+      prevT: number;
+      strokeId: number;
+      strokeDir: number;
+      stringStroke: number[];
+      strumBuffer: StrumBufferEntry[];
+      strumStartTime: number;
+    } | null = null;
+
+    function flushPointerStrumBuffer(now: number) {
+      if (!pointerTracker) return;
+      pointerTracker.strumBuffer = pointerTracker.strumBuffer.filter(
+        (e) => now - e.timestamp <= CHORD_STRUM_WINDOW_MS,
+      );
+      const activeChord =
+        manualChordRef.current ??
+        confirmedEntry?.chord ??
+        (!propsRef.current.active ? buildQuickChord(QUICK_CHORD_BANK[0]) : null);
+      if (!activeChord) {
+        pointerTracker.strumBuffer.length = 0;
+        return;
+      }
+
+      if (pointerTracker.strumBuffer.length >= 3) {
+        const latest = pointerTracker.strumBuffer[pointerTracker.strumBuffer.length - 1];
+        const avgIntensity =
+          pointerTracker.strumBuffer.reduce((sum, e) => sum + e.intensity, 0) /
+          pointerTracker.strumBuffer.length;
+        for (let i = 0; i < STRINGS; i++) {
+          const cs = activeChord.strings[i];
+          if (cs && !cs.muted) {
+            playStringWithEngine(cs, avgIntensity, latest.direction, now, latest.audioTime);
+          }
+        }
+        propsRef.current.onStrum(activeChord.name, latest.direction, avgIntensity);
+        pointerTracker.stringStroke.fill(pointerTracker.strokeId);
+        pointerTracker.strumBuffer.length = 0;
+      } else if (
+        pointerTracker.strumBuffer.length === 1 &&
+        now - pointerTracker.strumBuffer[0].timestamp >= SINGLE_STRING_WINDOW_MS
+      ) {
+        const entry = pointerTracker.strumBuffer[0];
+        const cs = activeChord.strings[entry.stringIndex];
+        if (cs && !cs.muted) {
+          playStringWithEngine(cs, entry.intensity, entry.direction, now, entry.audioTime);
+          propsRef.current.onStrum(activeChord.name, entry.direction, entry.intensity);
+        }
+        pointerTracker.strumBuffer.length = 0;
+      }
+    }
+
+    pointerStrumHandlerRef.current = {
+      onDown(clientX: number, clientY: number) {
+        const rect = box.getBoundingClientRect();
+        const px = clientX - rect.left;
+        const py = clientY - rect.top;
+        const now = performance.now();
+
+        // Ensure audio context unlocks on first mouse/touch strum when camera is off
+        const eng = propsRef.current.engine;
+       if (!eng.getState().samplerReady) {
+         eng.init();
+      }
+        if (!manualChordRef.current && !confirmedEntry && !propsRef.current.active) {
+          selectQuickChordRef.current?.(QUICK_CHORD_BANK[0]);
+        }
+
+        pointerTracker = {
+          prevX: px,
+          prevY: py,
+          prevT: now,
+          strokeId: 1,
+          strokeDir: 0,
+          stringStroke: [-1, -1, -1, -1, -1, -1],
+          strumBuffer: [],
+          strumStartTime: 0,
+        };
+      },
+      onMove(clientX: number, clientY: number) {
+        if (!pointerTracker) return;
+        const rect = box.getBoundingClientRect();
+        const px = clientX - rect.left;
+        const py = clientY - rect.top;
+        const now = performance.now();
+        const dt = Math.max(1, now - pointerTracker.prevT);
+        const dx = px - pointerTracker.prevX;
+        const dy = py - pointerTracker.prevY;
+
+        const prevLocal = screenToLocal(pointerTracker.prevX, pointerTracker.prevY);
+        const currLocal = screenToLocal(px, py);
+        pointerTracker.prevX = px;
+        pointerTracker.prevY = py;
+        pointerTracker.prevT = now;
+
+        const activeChord =
+          manualChordRef.current ??
+          confirmedEntry?.chord ??
+          (!propsRef.current.active ? buildQuickChord(QUICK_CHORD_BANK[0]) : null);
+        if (!activeChord) return;
+
+        const dir = Math.sign(dy);
+        if (dir !== 0 && dir !== pointerTracker.strokeDir) {
+          pointerTracker.strokeId += 1;
+          pointerTracker.strokeDir = dir;
+        }
+
+        const bridgeX = REF_BRIDGE_X * geom.rs;
+        const padLocal = 24 * geom.rs;
+        if (currLocal.x < -padLocal || currLocal.x > bridgeX + padLocal) return;
+
+        // Normalize pointer drag speed (~140px reference hand scale) into same quadratic curve
+        const speedPxPerMs = Math.hypot(dx, dy) / dt;
+        const intensity = Math.max(0.28, normalizeStrumVelocity(speedPxPerMs / 135));
+        const eng = propsRef.current.engine;
+
+        const hits = getStrummedStrings(prevLocal.y, currLocal.y, dt, now);
+        for (const hit of hits) {
+          const cs = activeChord.strings[hit.stringIndex];
+          if (!cs || cs.muted || pointerTracker.stringStroke[hit.stringIndex] === pointerTracker.strokeId) {
+            continue;
+          }
+          if (pointerTracker.strumBuffer.some((e) => e.stringIndex === hit.stringIndex)) continue;
+          if (pointerTracker.strumBuffer.length === 0) {
+            pointerTracker.strumStartTime = hit.crossingTimeMs;
+          }
+          pointerTracker.stringStroke[hit.stringIndex] = pointerTracker.strokeId;
+          pointerTracker.strumBuffer.push({
+            stringIndex: hit.stringIndex,
+            direction: hit.direction,
+            timestamp: hit.crossingTimeMs,
+            intensity,
+            audioTime: eng.getAudioTimeFor(hit.crossingTimeMs),
+          });
+        }
+
+        flushPointerStrumBuffer(now);
+      },
+      onUp() {
+        if (pointerTracker) {
+          flushPointerStrumBuffer(performance.now());
+          pointerTracker = null;
+        }
+      },
+    };
+
+    // ── Tier 2: Camera Hand Strum detection against frozen stringPixelY constants ──
     function detectStrum(
       strumH: Live | null,
       now: number,
       canPlay: boolean,
       activeChord: ConfirmedChord | null,
     ) {
-      const stringHitPadding = geom.G.STRING_SPACING_PX * STRING_HIT_PADDING_RATIO;
-
-      function getStringHitBounds(stringIndex: number) {
-        const centerY = geom.stringPixelY[stringIndex];
-        return {
-          top: centerY - stringHitPadding,
-          bottom: centerY + stringHitPadding,
-          center: centerY,
-        };
-      }
-
-      function getStrummedStrings(localY_prev: number, localY_curr: number, dt: number) {
-        const hits: Array<{ stringIndex: number; direction: Stroke; crossingTimeMs: number }> = [];
-        const denom = localY_curr - localY_prev;
-        for (let i = 0; i < STRINGS; i++) {
-          const bounds = getStringHitBounds(i);
-          const minY = Math.min(localY_prev, localY_curr);
-          const maxY = Math.max(localY_prev, localY_curr);
-          if (maxY < bounds.top || minY > bounds.bottom) continue;
-          const crossedDown = localY_prev < bounds.center && localY_curr >= bounds.center;
-          const crossedUp = localY_prev > bounds.center && localY_curr <= bounds.center;
-          if (crossedDown || crossedUp) {
-            const t = denom !== 0 ? clamp((bounds.center - localY_prev) / denom, 0, 1) : 1;
-            const crossingTimeMs = now - (1 - t) * dt;
-            hits.push({
-              stringIndex: i,
-              direction: crossedDown ? "down" : "up",
-              crossingTimeMs,
-            });
-          }
-        }
-        return hits;
-      }
-
-      const playString = (
-        cs: ConfirmedChord["strings"][number],
-        intensity: number,
-        stroke: Stroke,
-        audioTime?: number,
-      ) => {
-        const eng = propsRef.current.engine;
-        if (eng.getState().samplerReady) {
-          eng.pluckString(cs.stringIndex, cs.fret, intensity, stroke, audioTime);
-        } else {
-          triggerLocalPluck(cs.stringIndex, intensity, palmMuteActive, now);
-        }
-      };
-
       const flushStrumBuffer = (tr: StrumTracker) => {
         tr.strumBuffer = tr.strumBuffer.filter((e) => now - e.timestamp <= CHORD_STRUM_WINDOW_MS);
         if (!canPlay || !activeChord) {
@@ -1574,7 +1878,9 @@ export default function GuitarStage(props: StageProps) {
             tr.strumBuffer.reduce((sum, e) => sum + e.intensity, 0) / tr.strumBuffer.length;
           for (let i = 0; i < STRINGS; i++) {
             const cs = playChord.strings[i];
-            if (cs && !cs.muted) playString(cs, avgIntensity, latest.direction, latest.audioTime);
+            if (cs && !cs.muted) {
+              playStringWithEngine(cs, avgIntensity, latest.direction, now, latest.audioTime);
+            }
           }
           propsRef.current.onStrum(playChord.name, latest.direction, avgIntensity);
           tr.stringStroke.fill(tr.strokeId);
@@ -1586,7 +1892,7 @@ export default function GuitarStage(props: StageProps) {
           const entry = tr.strumBuffer[0];
           const cs = playChord.strings[entry.stringIndex];
           if (cs && !cs.muted) {
-            playString(cs, entry.intensity, entry.direction, entry.audioTime);
+            playStringWithEngine(cs, entry.intensity, entry.direction, now, entry.audioTime);
             propsRef.current.onStrum(playChord.name, entry.direction, entry.intensity);
           }
           tr.strumBuffer.length = 0;
@@ -1662,7 +1968,7 @@ export default function GuitarStage(props: StageProps) {
           const intensity = normalizeStrumVelocity(s.speed / hs);
           if (intensity === 0) continue;
 
-          const hits = getStrummedStrings(s.prevGy, s.gy, s.dt);
+          const hits = getStrummedStrings(s.prevGy, s.gy, s.dt, now);
           for (const hit of hits) {
             const cs = activeChord.strings[hit.stringIndex];
             if (!cs || cs.muted || tr.stringStroke[hit.stringIndex] === tr.strokeId) continue;
@@ -1857,11 +2163,11 @@ export default function GuitarStage(props: StageProps) {
         strumH,
         now,
         readyToPlay && !fistHolding && !fretMuted,
-        confirmedEntry?.chord ?? null,
+        manualChordRef.current ?? confirmedEntry?.chord ?? null,
       );
     }
 
-    // ── Dynamic 2D HUD Overlay ──────────────────────────────────────────────
+    // ── Dynamic 2D HUD Overlay (Fret Zone, Numbered Finger Dots & Red × Mute Markers) ──
     function drawDynamicElements(
       ctx: CanvasRenderingContext2D,
       now: number,
@@ -1888,24 +2194,26 @@ export default function GuitarStage(props: StageProps) {
       };
 
       const activePreview = p.previewChord && now < p.previewChord.untilMs ? p.previewChord : null;
-      const displayChord: ConfirmedChord | null = confirmedEntry
-        ? confirmedEntry.chord
-        : activePreview
-          ? buildChordOutput(
-              {
-                name: activePreview.label,
-                frets: activePreview.frets.map((f) => (f < 0 ? null : f)),
-                fretPosition: 0,
-                isBarreChord: false,
-                barreFret: null,
-                confidence: 1,
-              },
-              fretPositions,
-              stringPixelY,
-              baseNotes,
-              isPalmMuted,
-            )
-          : null;
+      const displayChord: ConfirmedChord | null = manualChordRef.current
+        ? manualChordRef.current
+        : confirmedEntry
+          ? confirmedEntry.chord
+          : activePreview
+            ? buildChordOutput(
+                {
+                  name: activePreview.label,
+                  frets: activePreview.frets.map((f) => (f < 0 ? null : f)),
+                  fretPosition: 0,
+                  isBarreChord: false,
+                  barreFret: null,
+                  confidence: 1,
+                },
+                fretPositions,
+                stringPixelY,
+                baseNotes,
+                isPalmMuted,
+              )
+            : null;
 
       // 1) Active fret zone highlight
       if (displayChord) {
@@ -1978,9 +2286,7 @@ export default function GuitarStage(props: StageProps) {
         ctx.globalAlpha = palmGlowAlpha;
         ctx.drawImage(palmGlowCanvas, bx - radius, -radius, radius * 2, radius * 2);
         ctx.restore();
-      }
 
-      if (palmGlowAlpha > 0.01) {
         ctx.fillStyle = `rgba(255, 179, 0, ${(0.78 * palmGlowAlpha).toFixed(3)})`;
         for (let i = 0; i < STRINGS; i++) {
           ctx.beginPath();
@@ -1989,11 +2295,12 @@ export default function GuitarStage(props: StageProps) {
         }
       }
 
-      // 3) Finger position dots (#00FF88) with Locked Section 3A minimum pixel floors
+      // 3) Numbered Finger Dots (#00FF88, 1–4) + Red × Mute Markers near the nut
       if (displayChord) {
-        const outerR = Math.max(s(5.0), geom.G.STRING_SPACING_PX * 0.65);
-        const midR = Math.max(s(3.4), geom.G.STRING_SPACING_PX * 0.44);
-        const innerR = Math.max(s(1.6), geom.G.STRING_SPACING_PX * 0.20);
+        const fingerMap = computeFingerNumbers(displayChord);
+        const outerR = Math.max(s(6.8), geom.G.STRING_SPACING_PX * 0.82);
+        const midR = Math.max(s(5.0), geom.G.STRING_SPACING_PX * 0.62);
+        const flipped = Math.cos(drawAngle) < 0;
 
         if (displayChord.isBarreChord && displayChord.barreFret !== null) {
           const barred = displayChord.strings.filter(
@@ -2014,35 +2321,50 @@ export default function GuitarStage(props: StageProps) {
 
         for (const cs of displayChord.strings) {
           if (cs.muted) {
-            const mx = cs.localX - s(7.5);
-            const r = s(2.1);
-            ctx.strokeStyle = "rgba(200, 200, 220, 0.52)";
-            ctx.lineWidth = s(1.0);
+            // Red × mute marker near the nut
+            const mx = -s(8.5);
+            const r = Math.max(s(2.6), 2.2);
+            ctx.strokeStyle = "#ff4d6a";
+            ctx.lineWidth = Math.max(s(1.6), 1.4);
             ctx.beginPath();
             ctx.moveTo(mx - r, cs.localY - r); ctx.lineTo(mx + r, cs.localY + r);
             ctx.moveTo(mx + r, cs.localY - r); ctx.lineTo(mx - r, cs.localY + r);
             ctx.stroke();
           } else if (cs.fret > 0) {
+            const fingerNum = fingerMap.get(cs.stringIndex) ?? 1;
+
+            // Outer ambient halo
             ctx.beginPath();
             ctx.arc(cs.localX, cs.localY, outerR, 0, Math.PI * 2);
-            ctx.fillStyle = "rgba(0, 255, 136, 0.22)";
+            ctx.fillStyle = "rgba(0, 255, 136, 0.24)";
             ctx.fill();
 
+            // Solid #00FF88 badge disc with dark crisp border
             ctx.beginPath();
             ctx.arc(cs.localX, cs.localY, midR, 0, Math.PI * 2);
-            ctx.strokeStyle = "rgba(0, 255, 136, 0.78)";
-            ctx.lineWidth = s(1.4);
-            ctx.stroke();
-
-            ctx.beginPath();
-            ctx.arc(cs.localX, cs.localY, innerR, 0, Math.PI * 2);
             ctx.fillStyle = "#00FF88";
             ctx.fill();
+            ctx.strokeStyle = "rgba(6, 16, 12, 0.92)";
+            ctx.lineWidth = Math.max(s(1.1), 1);
+            ctx.stroke();
+
+            // Finger number (1–4) upright inside dot
+            ctx.save();
+            ctx.translate(cs.localX, cs.localY);
+            if (flipped) ctx.rotate(Math.PI);
+            const fontPx = Math.max(8.5, midR * 1.45);
+            ctx.font = `800 ${fontPx.toFixed(1)}px ui-sans-serif, system-ui, -apple-system, sans-serif`;
+            ctx.fillStyle = "#04130b";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(String(fingerNum), 0, 0.4);
+            ctx.restore();
           } else {
+            // Open string ring near nut
             ctx.beginPath();
-            ctx.arc(cs.localX - s(7.5), cs.localY, s(2.2), 0, Math.PI * 2);
-            ctx.strokeStyle = "rgba(0, 255, 136, 0.78)";
-            ctx.lineWidth = s(1.0);
+            ctx.arc(-s(8.5), cs.localY, Math.max(s(2.5), 2.1), 0, Math.PI * 2);
+            ctx.strokeStyle = "rgba(0, 255, 136, 0.85)";
+            ctx.lineWidth = Math.max(s(1.2), 1.1);
             ctx.stroke();
           }
         }
@@ -2062,7 +2384,6 @@ export default function GuitarStage(props: StageProps) {
       const strumScale = (roleStrum ? lastHandScale[roleStrum] : undefined) ?? 110;
       const fretScale = (roleFret ? lastHandScale[roleFret] : undefined) ?? 110;
 
-      // 1) Soft contact shadow cast onto the 3D guitar body & fretboard by your hands
       gHand.save();
       buildForegroundHandsPath(gHand, strumLm, strumScale, fretLm, fretScale);
       gHand.shadowColor = "rgba(0, 0, 0, 0.52)";
@@ -2073,7 +2394,6 @@ export default function GuitarStage(props: StageProps) {
       gHand.fill();
       gHand.restore();
 
-      // 2) Clip live mirrored webcam video to the strumming hand + fretting fingertips
       const vw = video.videoWidth;
       const vh = video.videoHeight;
       const s = Math.max(W / vw, H / vh);
@@ -2098,24 +2418,14 @@ export default function GuitarStage(props: StageProps) {
       }
       if (confirmedEntry && now - confirmedEntry.lastSeenAt > CHORD_GRACE_MS) {
         confirmedEntry = null;
-        emitChord(null, null);
+        emitChord(manualChordRef.current ?? null, null);
       } else if (!confirmedEntry && lastChordEmitSig === "MUTE" && now >= fretMuteUntil) {
-        emitChord(null, null);
+        emitChord(manualChordRef.current ?? null, null);
       }
 
       g2.clearRect(0, 0, W, H);
 
-      const useLivePose = p.active && guitarState.poseInitialized;
-      const scale = guitarState.scale;
-      const silhouetteCenterX = (geom.G.TOTAL_LENGTH_PX - geom.G.HEADSTOCK_LENGTH_PX) * 0.5;
-      const drawAngle = useLivePose ? guitarState.angle : -0.07;
-      const origin = useLivePose
-        ? liveOrigin()
-        : {
-            x: W * 0.5 - (silhouetteCenterX - geom.G.NECK_LENGTH_PX * 0.5) * scale * Math.cos(drawAngle),
-            y: H * 0.54 - (silhouetteCenterX - geom.G.NECK_LENGTH_PX * 0.5) * scale * Math.sin(drawAngle),
-          };
-
+      const { origin, drawAngle, scale } = getCurrentPose(W, H);
       const isPalmMuted = palmMuteActive || palmMuteRef.current;
 
       // 1) Render True 3D PBR Guitar Layer
@@ -2133,7 +2443,7 @@ export default function GuitarStage(props: StageProps) {
       // 2) Render Foreground Masked Hands ON TOP of the 3D Guitar so you physically hold it
       drawForegroundHandsMask(W, H);
 
-      // 3) Render 2D HUD Overlay (#00FF88 chord dots, fret zone pill, skeleton)
+      // 3) Render 2D HUD Overlay (#00FF88 numbered finger dots, red × mute markers, fret zone pill)
       g2.save();
       g2.translate(origin.x, origin.y);
       g2.rotate(drawAngle);
@@ -2226,6 +2536,10 @@ export default function GuitarStage(props: StageProps) {
       g2.setTransform(dpr, 0, 0, dpr, 0, 0);
       gHand.setTransform(dpr, 0, 0, dpr, 0, 0);
 
+      if (pointerTracker && pointerTracker.strumBuffer.length > 0) {
+        flushPointerStrumBuffer(now);
+      }
+
       if (propsRef.current.handedness !== prevPropHandedness) {
         const nextH = propsRef.current.handedness;
         prevPropHandedness = nextH;
@@ -2266,7 +2580,6 @@ export default function GuitarStage(props: StageProps) {
       drawScene(now, W, H);
     };
 
-    // Locked Section 3B: ResizeObserver caches container dimensions (zero per-frame layout reads)
     const resizeObserver = new ResizeObserver((entries) => {
       if (stopped) return;
       const entry = entries[0];
@@ -2329,6 +2642,8 @@ export default function GuitarStage(props: StageProps) {
       resizeObserver.disconnect();
       if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       cancelCalibRef.current = null;
+      selectQuickChordRef.current = null;
+      pointerStrumHandlerRef.current = null;
       guitar3D.dispose();
       stream?.getTracks().forEach((t) => t.stop());
       video.srcObject = null;
@@ -2352,10 +2667,35 @@ export default function GuitarStage(props: StageProps) {
   const ringCircumference = 2 * Math.PI * 28;
   const ringOffset = ringCircumference * (1 - calibUI.progress);
 
+  // Floating chord diagram calculations
+  const cardChord = hudChord;
+  const cardFingers = cardChord ? computeFingerNumbers(cardChord) : null;
+  const cardFretted = cardChord ? cardChord.strings.filter((cs) => !cs.muted && cs.fret > 0) : [];
+  const cardBaseFret =
+    cardFretted.length > 0 ? Math.max(1, Math.min(...cardFretted.map((cs) => cs.fret))) : 1;
+  const cardSpanFrets = 4;
+
   return (
     <div
       ref={boxRef}
-      className={`guitar-stage relative h-full w-full overflow-hidden rounded-2xl ${
+      onPointerDown={(e) => {
+        if ((e.target as HTMLElement)?.closest("button")) return;
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+        pointerStrumHandlerRef.current?.onDown(e.clientX, e.clientY);
+      }}
+      onPointerMove={(e) => {
+        pointerStrumHandlerRef.current?.onMove(e.clientX, e.clientY);
+      }}
+      onPointerUp={(e) => {
+        if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+        pointerStrumHandlerRef.current?.onUp();
+      }}
+      onPointerCancel={() => {
+        pointerStrumHandlerRef.current?.onUp();
+      }}
+      className={`guitar-stage relative h-full w-full touch-none select-none overflow-hidden rounded-2xl cursor-grab active:cursor-grabbing ${
         props.active
           ? "bg-transparent"
           : "bg-[radial-gradient(circle_at_50%_48%,#1e222e_0%,#12151d_65%,#0b0d12_100%)]"
@@ -2384,7 +2724,7 @@ export default function GuitarStage(props: StageProps) {
         className="pointer-events-none absolute inset-0 h-full w-full"
       />
 
-      {/* Layer 4: Crisp 2D HUD Overlay (#00FF88 Chord Dots, Fret Zone Pill, Skeleton) */}
+      {/* Layer 4: Crisp 2D HUD Overlay (#00FF88 Numbered Finger Dots, Red × Mute Markers, Fret Zone Pill) */}
       <canvas
         id="guitar-strings"
         ref={canvasRef}
@@ -2438,26 +2778,155 @@ export default function GuitarStage(props: StageProps) {
         </div>
       )}
 
-      {badgeText && (
-        <div className="absolute left-4 bottom-4 flex items-center gap-2 rounded-full bg-black/55 px-3 py-1.5 backdrop-blur">
-          <span
-            className={`h-1.5 w-1.5 rounded-full ${
-              muteLabel === "Muted"
-                ? "bg-rose-400"
-                : muteLabel === "Palm mute"
-                  ? "bg-amber-400"
-                  : calibUI.active
+      {/* Floating Bottom-Left Chord Diagram Card + 1–8 Quick Chord Selector */}
+      <div className="pointer-events-auto absolute left-4 bottom-4 z-20 flex flex-col gap-2">
+        {badgeText && (
+          <div className="flex w-fit items-center gap-2 rounded-full bg-black/65 px-3 py-1.5 ring-1 ring-white/10 backdrop-blur">
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                muteLabel === "Muted"
+                  ? "bg-rose-400"
+                  : muteLabel === "Palm mute"
                     ? "bg-amber-400"
-                    : props.active
-                      ? calibrated
-                        ? "bg-emerald-400"
-                        : "bg-sky-400"
-                      : "bg-zinc-600"
-            }`}
-          />
-          <span className="text-[10px] font-medium text-white/80">{badgeText}</span>
+                    : calibUI.active
+                      ? "bg-amber-400"
+                      : props.active
+                        ? calibrated
+                          ? "bg-emerald-400"
+                          : "bg-sky-400"
+                        : "bg-zinc-600"
+              }`}
+            />
+            <span className="text-[10px] font-medium text-white/80">{badgeText}</span>
+          </div>
+        )}
+
+        <div className="w-[216px] rounded-xl bg-[#0b0d13]/85 p-3 ring-1 ring-white/15 shadow-2xl backdrop-blur-md">
+          <div className="mb-1.5 flex items-baseline justify-between">
+            <span className="text-sm font-extrabold tracking-tight text-white">
+              {cardChord ? cardChord.name : "Open / Drag Strings"}
+            </span>
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+              {cardChord ? `${cardBaseFret}fr` : "Keys 1–8"}
+            </span>
+          </div>
+
+          {/* 6-String Vertical Fretboard Diagram (E A D G B e left-to-right) */}
+          <svg viewBox="0 0 132 104" className="mx-auto block h-[96px] w-[124px]">
+            {/* Nut or base-fret indicator */}
+            {cardBaseFret === 1 ? (
+              <rect x="18" y="16" width="96" height="4" rx="1" fill="#e8e2d5" />
+            ) : (
+              <line x1="18" y1="18" x2="114" y2="18" stroke="rgba(255,255,255,0.35)" strokeWidth="1.5" />
+            )}
+
+            {/* Horizontal fret wires */}
+            {[1, 2, 3, 4].map((f) => {
+              const fy = 18 + f * 19;
+              return (
+                <line
+                  key={f}
+                  x1="18"
+                  y1={fy}
+                  x2="114"
+                  y2={fy}
+                  stroke="rgba(255,255,255,0.22)"
+                  strokeWidth="1.2"
+                />
+              );
+            })}
+
+            {/* 6 vertical strings + red × mute / open ○ / #00FF88 numbered dots */}
+            {[0, 1, 2, 3, 4, 5].map((strIdx) => {
+              const sx = 20 + strIdx * 18.4;
+              const cs = cardChord?.strings.find((s) => s.stringIndex === strIdx);
+              const isMuted = cs ? cs.muted : false;
+              const fret = cs && !cs.muted ? cs.fret : 0;
+              const finger = cardFingers?.get(strIdx) ?? 1;
+              const relFret = fret > 0 ? fret - cardBaseFret + 1 : 0;
+
+              return (
+                <g key={strIdx}>
+                  <line
+                    x1={sx}
+                    y1="18"
+                    x2={sx}
+                    y2={18 + cardSpanFrets * 19}
+                    stroke={strIdx < 3 ? "rgba(218,222,235,0.55)" : "rgba(218,222,235,0.35)"}
+                    strokeWidth={strIdx < 3 ? 1.6 : 1.0}
+                  />
+
+                  {cs && isMuted && (
+                    <g stroke="#ff4d6a" strokeWidth="1.8" strokeLinecap="round">
+                      <line x1={sx - 3.5} y1="5" x2={sx + 3.5} y2="12" />
+                      <line x1={sx + 3.5} y1="5" x2={sx - 3.5} y2="12" />
+                    </g>
+                  )}
+
+                  {cs && !isMuted && fret === 0 && (
+                    <circle
+                      cx={sx}
+                      cy="8.5"
+                      r="3.5"
+                      fill="none"
+                      stroke="#00FF88"
+                      strokeWidth="1.5"
+                    />
+                  )}
+
+                  {cs && !isMuted && relFret >= 1 && relFret <= cardSpanFrets && (
+                    <g>
+                      <circle
+                        cx={sx}
+                        cy={18 + (relFret - 0.5) * 19}
+                        r="7.2"
+                        fill="#00FF88"
+                        stroke="#05140c"
+                        strokeWidth="1.1"
+                      />
+                      <text
+                        x={sx}
+                        y={18 + (relFret - 0.5) * 19 + 0.6}
+                        textAnchor="middle"
+                        dominantBaseline="middle"
+                        fill="#04130b"
+                        fontSize="8.5"
+                        fontWeight="800"
+                      >
+                        {finger}
+                      </text>
+                    </g>
+                  )}
+                </g>
+              );
+            })}
+          </svg>
+
+          {/* 1–8 Quick Chord Bank Pills */}
+          <div className="mt-2 grid grid-cols-4 gap-1">
+            {QUICK_CHORD_BANK.map((preset) => {
+              const active = selectedQuickKey === preset.keyNum;
+              return (
+                <button
+                  key={preset.keyNum}
+                  type="button"
+                  onClick={() =>
+                    selectQuickChordRef.current?.(active ? null : preset)
+                  }
+                  className={`rounded-md px-1.5 py-1 text-[10px] font-bold transition ${
+                    active
+                      ? "bg-[#00FF88] text-zinc-950 shadow-sm"
+                      : "bg-white/8 text-zinc-300 hover:bg-white/15"
+                  }`}
+                >
+                  <span className="opacity-60">{preset.keyNum}:</span>
+                  {preset.name}
+                </button>
+              );
+            })}
+          </div>
         </div>
-      )}
+      </div>
     </div>
   );
 }
