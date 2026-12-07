@@ -2812,7 +2812,7 @@ export default function GuitarStage(props: StageProps) {
           </div>
 
           {/* 6-String Vertical Fretboard Diagram (E A D G B e left-to-right) */}
-          <svg viewBox="0 0 132 104" className="mx-auto block h-[96px] w-[124px]">
+          <svg viewBox="0 0 132 104" className="mx-auto block h-24 w-[124px]">
             {/* Nut or base-fret indicator */}
             {cardBaseFret === 1 ? (
               <rect x="18" y="16" width="96" height="4" rx="1" fill="#e8e2d5" />

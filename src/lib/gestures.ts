@@ -75,6 +75,7 @@ export function palmCenter(lm: Pt[]): Pt {
  * Default ratio 0.40 places the guitar neck at the proximal upper palm.
  */
 export function computePalmAnchor(landmarks: readonly Pt[], palmOffsetRatio = 0.40): Pt {
+  const ratio = clamp(palmOffsetRatio, 0, 1);
   const mcpCenter = {
     x: (landmarks[5].x + landmarks[9].x + landmarks[13].x + landmarks[17].x) / 4,
     y: (landmarks[5].y + landmarks[9].y + landmarks[13].y + landmarks[17].y) / 4,
@@ -85,8 +86,8 @@ export function computePalmAnchor(landmarks: readonly Pt[], palmOffsetRatio = 0.
     y: mcpCenter.y - wrist.y,
   };
   return {
-    x: wrist.x + palmVec.x * palmOffsetRatio,
-    y: wrist.y + palmVec.y * palmOffsetRatio,
+    x: wrist.x + palmVec.x * ratio,
+    y: wrist.y + palmVec.y * ratio,
   };
 }
 
@@ -172,7 +173,7 @@ const DIP_INDICES = [7, 11, 15, 19] as const;
 
 export const CURL_EXTENDED_DEG = 155;
 export const CURL_CURLED_DEG = 95;
-const CURL_HYSTERESIS_DEG = 4;
+const CURL_HYSTERESIS_DEG = 7;
 
 /**
  * Interior PIP joint angle in degrees (180° = fully straight, < 95° = curled).
@@ -198,7 +199,7 @@ export function getFingerCurl(landmarks: readonly Pt[], fingerIndex: number): Fi
 }
 
 /**
- * Classifies all 4 fingers [Index, Middle, Ring, Pinky] with gentle ±4° Schmitt
+ * Classifies all 4 fingers [Index, Middle, Ring, Pinky] with ±7° Schmitt
  * hysteresis when `prev` is provided so micro-jitter near 95° / 155° does not
  * repeatedly flip states and reset the 140ms chord hold timer.
  */
@@ -216,14 +217,19 @@ export function classifyFingerCurls(
   const curls = angles.map((angle, i): FingerCurl => {
     const last = prev?.[i];
     if (last === "EXTENDED") {
-      if (angle < CURL_CURLED_DEG) return "CURLED";
+      if (angle < CURL_CURLED_DEG - CURL_HYSTERESIS_DEG) return "CURLED";
       if (angle < CURL_EXTENDED_DEG - CURL_HYSTERESIS_DEG) return "PARTIAL";
       return "EXTENDED";
     }
     if (last === "CURLED") {
-      if (angle > CURL_EXTENDED_DEG) return "EXTENDED";
+      if (angle > CURL_EXTENDED_DEG + CURL_HYSTERESIS_DEG) return "EXTENDED";
       if (angle > CURL_CURLED_DEG + CURL_HYSTERESIS_DEG) return "PARTIAL";
       return "CURLED";
+    }
+    if (last === "PARTIAL") {
+      if (angle > CURL_EXTENDED_DEG + CURL_HYSTERESIS_DEG * 0.5) return "EXTENDED";
+      if (angle < CURL_CURLED_DEG - CURL_HYSTERESIS_DEG * 0.5) return "CURLED";
+      return "PARTIAL";
     }
     if (angle > CURL_EXTENDED_DEG) return "EXTENDED";
     if (angle < CURL_CURLED_DEG) return "CURLED";
@@ -279,12 +285,14 @@ export function isRelaxedHand(m: HandMetrics) {
  * All four fingers extended relatively straight and held together (not splayed wide).
  */
 export function isFlatPalmMute(lm: Pt[], m: HandMetrics): boolean {
-  if (!m.ext.every((e) => e > 0.62) || m.clarity < 0.52) return false;
+  if (!m.ext.every((e) => e > 0.64) || m.clarity < 0.54) return false;
   const scale = Math.max(m.scale, 1);
   // Adjacent fingertip spread stays compact like a flat palm resting near the bridge.
   const adjacentGap =
     (dist(lm[8], lm[12]) + dist(lm[12], lm[16]) + dist(lm[16], lm[20])) / (3 * scale);
-  return adjacentGap < 0.48;
+  // Ensure fingers are aligned across the palm rather than staggered in a strumming claw.
+  const tipSpan = dist(lm[8], lm[20]) / scale;
+  return adjacentGap < 0.46 && tipSpan < 1.25;
 }
 
 /**
@@ -292,11 +300,15 @@ export function isFlatPalmMute(lm: Pt[], m: HandMetrics): boolean {
  * All four fingers firmly curled into the palm with the thumb tucked inward.
  */
 export function isClosedFist(lm: Pt[], m: HandMetrics): boolean {
-  if (!m.ext.every((e) => e < 0.28) || m.clarity < 0.62) return false;
+  if (!m.ext.every((e) => e < 0.25) || m.clarity < 0.64) return false;
   const scale = Math.max(m.scale, 1);
+  const tipsPackedToPalm =
+    (dist(lm[8], m.palm) + dist(lm[12], m.palm) + dist(lm[16], m.palm) + dist(lm[20], m.palm)) /
+      (4 * scale) <
+    0.62;
   const thumbTucked =
-    dist(lm[4], lm[9]) < scale * 0.78 || dist(lm[4], lm[6]) < scale * 0.68;
-  return thumbTucked;
+    dist(lm[4], lm[9]) < scale * 0.74 || dist(lm[4], lm[6]) < scale * 0.65;
+  return tipsPackedToPalm && thumbTucked;
 }
 
 /**
