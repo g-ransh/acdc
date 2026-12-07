@@ -300,7 +300,7 @@ export function rebindChordCoordinates(
   };
 }
 
-// ── Section D: Chord Library & Fuzzy Matching ───────────────────────────────
+// ── Section D: Nu-Metal / AC/DC Power-Chord & Chord Library Engine ─────────
 
 export const CHORD_CONFIDENCE_THRESHOLD = 0.65;
 
@@ -319,11 +319,12 @@ export type ChordLibraryEntry = {
 };
 
 export const CHORD_LIBRARY: readonly ChordLibraryEntry[] = Object.freeze([
-  // ── Power Chords (HIGHEST PRIORITY — checked first) ──
+  // ── 2-Finger & 3-Finger Nu-Metal / AC/DC Power Chords (HIGHEST PRIORITY) ──
+  // 3-finger power chords (root + 5th + octave)
   {
-    id: "E5",
+    id: "E5_3FINGER",
     label: "E5",
-    pattern: ["CURLED", "EXTENDED", "EXTENDED", "EXTENDED"],
+    pattern: ["CURLED", "CURLED", "CURLED", "EXTENDED"],
     frets: [0, 2, 2, null, null, null],
     isPower: true,
     moveableRootString: 0,
@@ -333,7 +334,7 @@ export const CHORD_LIBRARY: readonly ChordLibraryEntry[] = Object.freeze([
     fretPosition: 0,
   },
   {
-    id: "A5",
+    id: "A5_3FINGER",
     label: "A5",
     pattern: ["CURLED", "CURLED", "EXTENDED", "EXTENDED"],
     frets: [null, 0, 2, 2, null, null],
@@ -345,10 +346,80 @@ export const CHORD_LIBRARY: readonly ChordLibraryEntry[] = Object.freeze([
     fretPosition: 0,
   },
   {
+    id: "D5_3FINGER",
+    label: "D5",
+    pattern: ["CURLED", "EXTENDED", "CURLED", "CURLED"],
+    frets: [null, null, 0, 2, 3, null],
+    isPower: true,
+    powerRootString: 2,
+    isBarreChord: false,
+    barreFret: null,
+    fretPosition: 0,
+  },
+
+  // 2-finger power chords (root + 5th)
+  {
+    id: "E5",
+    label: "E5",
+    pattern: ["CURLED", "EXTENDED", "EXTENDED", "EXTENDED"],
+    frets: [0, 2, null, null, null, null],
+    isPower: true,
+    moveableRootString: 0,
+    powerRootString: 0,
+    isBarreChord: false,
+    barreFret: null,
+    fretPosition: 0,
+  },
+  {
+    id: "F5",
+    label: "F5",
+    pattern: ["CURLED", "CURLED", "EXTENDED", "PARTIAL"],
+    frets: [1, 3, null, null, null, null],
+    isPower: true,
+    moveableRootString: 0,
+    isBarreChord: false,
+    barreFret: null,
+    fretPosition: 1,
+  },
+  {
+    id: "G5",
+    label: "G5",
+    pattern: ["PARTIAL", "CURLED", "EXTENDED", "EXTENDED"],
+    frets: [3, 5, null, null, null, null],
+    isPower: true,
+    moveableRootString: 0,
+    isBarreChord: false,
+    barreFret: null,
+    fretPosition: 3,
+  },
+  {
+    id: "A5",
+    label: "A5",
+    pattern: ["CURLED", "PARTIAL", "EXTENDED", "EXTENDED"],
+    frets: [null, 0, 2, null, null, null],
+    isPower: true,
+    moveableRootString: 1,
+    powerRootString: 1,
+    isBarreChord: false,
+    barreFret: null,
+    fretPosition: 0,
+  },
+  {
+    id: "C5",
+    label: "C5",
+    pattern: ["PARTIAL", "PARTIAL", "EXTENDED", "EXTENDED"],
+    frets: [null, 3, 5, null, null, null],
+    isPower: true,
+    moveableRootString: 1,
+    isBarreChord: false,
+    barreFret: null,
+    fretPosition: 3,
+  },
+  {
     id: "D5",
     label: "D5",
-    pattern: ["CURLED", "CURLED", "CURLED", "EXTENDED"],
-    frets: [null, null, 0, 2, 2, null],
+    pattern: ["CURLED", "PARTIAL", "CURLED", "EXTENDED"],
+    frets: [null, null, 0, 2, null, null],
     isPower: true,
     powerRootString: 2,
     isBarreChord: false,
@@ -533,7 +604,10 @@ export function matchChordLibrary(
         ? 0.88 + avgClarity * 0.12
         : 0.58 + fuzzyLean * 0.24 + avgClarity * 0.04;
 
-    // Gentle thumb tie-breaker for shapes sharing identical 4-finger curls (E major vs A minor)
+    if (entry.isPower) {
+      confidence = Math.min(1, confidence + 0.02);
+    }
+
     if (entry.preferredThumb && thumb) {
       if (thumb === entry.preferredThumb) confidence = Math.min(1, confidence + 0.015);
       else confidence = Math.max(0, confidence - 0.025);
@@ -562,7 +636,7 @@ export function matchChordLibrary(
   const { entry, confidence } = best;
   const zoneFret = zoneToFret(fretZone);
 
-  // Moveable power chord shapes (E5 & A5) become barre chords in fret zones 1–4
+  // Moveable power chord shapes become barre chords in fret zones 1–4
   if (entry.moveableRootString !== undefined && zoneFret > 0) {
     const shiftedFrets = entry.frets.map((f) => (f === null ? null : Math.min(24, f + zoneFret)));
     const naming: ChordNamingMode = {
@@ -719,8 +793,6 @@ export function isRecognizableFretShape(
   angles: readonly [number, number, number, number],
   thumb: ThumbState,
 ): boolean {
-  // Single-note point or any high-confidence library chord claims the fret hand.
-  // Avoid triggering auto-handedness on a casual flat open hand or closed fist.
   if (curls[0] === "EXTENDED" && curls[1] === "CURLED" && curls[2] === "CURLED" && curls[3] === "CURLED") {
     return true;
   }

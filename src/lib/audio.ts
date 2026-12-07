@@ -22,6 +22,24 @@ export type GuitarPreset = {
   outputGain: number;       // channel loudness balance before limiter
 };
 
+export type MetalRigSettings = {
+  gain: number;             // 0.0 - 1.0 (scales preGain & tube drive)
+  tightnessHz: number;      // 60 - 260 Hz (pre-amp high-pass tightening)
+  midScoopDb: number;       // -12 - +6 dB (post-amp mid cut/boost)
+  presenceDb: number;       // -6 - +10 dB (high-shelf/high-band bite)
+  gateThreshold: number;    // 0.0 - 1.0 (noise gate trigger sensitivity)
+  gateHoldMs: number;       // 20 - 250 ms (hold time after last note/strum)
+};
+
+export const DEFAULT_METAL_RIG: MetalRigSettings = Object.freeze({
+  gain: 0.92,
+  tightnessHz: 110,
+  midScoopDb: -5.0,
+  presenceDb: 4.5,
+  gateThreshold: 0.25,
+  gateHoldMs: 90,
+});
+
 export const GUITAR_PRESETS: Record<PresetId, GuitarPreset> = {
   clean: {
     id: "clean",
@@ -96,6 +114,7 @@ export type AudioEngineState = {
   presetId: PresetId;
   tuningId: TuningId;
   palmMuted: boolean;
+  rig: MetalRigSettings;
 };
 
 type StateListener = (state: AudioEngineState) => void;
@@ -121,11 +140,6 @@ function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
-/**
- * Asymmetric tube saturation transfer curve.
- * Positive and negative half-cycles clip slightly differently (like a real 12AX7
- * triode), producing warm 2nd-order thickness alongside aggressive 3rd-order grit.
- */
 function buildAsymmetricTubeCurve(drive: number, asymmetry: number, samples = 2048): Float32Array {
   const curve = new Float32Array(samples);
   const k = Math.max(0.5, drive);
@@ -140,10 +154,6 @@ function buildAsymmetricTubeCurve(drive: number, asymmetry: number, samples = 20
   return curve;
 }
 
-/**
- * Generates a closed-back 4x12 Celestion V30-inspired speaker cabinet impulse
- * response (deterministic, ~36 ms, zero harsh white-noise fizz).
- */
 function buildCabinetIR(sampleRate: number): AudioBuffer {
   const durationSec = 0.036;
   const len = Math.max(256, Math.floor(sampleRate * durationSec));
@@ -151,7 +161,6 @@ function buildCabinetIR(sampleRate: number): AudioBuffer {
   const buf = rawCtx.createBuffer(1, len, sampleRate);
   const d = buf.getChannelData(0);
 
-  // Direct impulse + SM57 close-mic grille/baffle early reflections
   const taps: ReadonlyArray<[number, number]> = [
     [0.0, 1.0],
     [0.00036, 0.24],
@@ -164,8 +173,6 @@ function buildCabinetIR(sampleRate: number): AudioBuffer {
     if (idx < len) d[idx] += amp;
   }
 
-  // Damped 12" speaker resonant modes: tight 105 Hz thump, woody 220 Hz body,
-  // 680 Hz box dip, 2.35 kHz V30 vocal bite, and 3.6 kHz pick edge.
   const modes: ReadonlyArray<[number, number, number, number]> = [
     [105, 0.012, 175, 0],
     [220, 0.007, 250, 0.2],
@@ -183,7 +190,6 @@ function buildCabinetIR(sampleRate: number): AudioBuffer {
     d[i] += sum;
   }
 
-  // Smooth cone low-pass (~4.2 kHz) to eliminate digital buzz
   const rc = 1 / (2 * Math.PI * 4200);
   const dt = 1 / sampleRate;
   const a = dt / (rc + dt);
@@ -207,29 +213,6 @@ function buildCabinetIR(sampleRate: number): AudioBuffer {
   return buf;
 }
 
-/**
- * Tone.js Heavy-Metal Electric Guitar Audio Engine.
- *
- * Signal chain:
- * Tone.Sampler (6 open strings: E2, A2, D3, G3, B3, E4)
- *   + Pick-Attack Transient (bandpass noise burst -> fast envelope -> pre-amp / clean)
- *   ├─(A: Clean bypass)─────────────────────────────────────────────┐
- *   └─(B: High-Gain Amp)                                            │
- *       -> Pre-HP (110 Hz, tightens sub-bass mud)                   │
- *       -> Pre-Mid Boost (900 Hz Tube-Screamer push)                │
- *       -> Pre-Gain -> Tube Stage 1 (asymmetric WaveShaper, 2x)     │
- *       -> Inter-Stage LP (4.8 kHz) -> Tube Stage 2 (WaveShaper, 2x)│
- *   -> Tone.CrossFade (clean vs amp)                                │
- *   -> Tone.EQ3 (3-band post-amp tone stack)
- *   -> Palm-Mute Chug Resonance (125 Hz peaking bump when palmMuted)
- *   -> Speaker Cabinet (HP 85 Hz -> Tone.Convolver 4x12 IR -> LP 4.5 kHz)
- *   -> Tone.Compressor (-16 dB, 5:1, 2 ms attack, 80 ms release)
- *   -> Tone.Reverb (1.1 s decay)
- *   -> Dual-Mic Stereo Spread (L direct + R 6.5 ms room/cab offset)
- *   -> Tone.Gain (master volume + instant click-free mute gate)
- *   -> Tone.Limiter (-1 dB)
- *   -> Tone.Destination
- */
 export class GuitarEngine {
   private initialized = false;
   private disposed = false;
@@ -256,17 +239,20 @@ export class GuitarEngine {
   private stereoSplit: Tone.Split | null = null;
   private stereoRightDelay: Tone.Delay | null = null;
   private stereoMerge: Tone.Merge | null = null;
+  private gateGain: Tone.Gain | null = null;
   private masterGain: Tone.Gain | null = null;
   private limiter: Tone.Limiter | null = null;
 
   private currentPreset: GuitarPreset = GUITAR_PRESETS.metal;
   private currentTuning: Tuning = getTuning("standard");
   private baseNotes: string[] = [...this.currentTuning.strings];
+  private rig: MetalRigSettings = { ...DEFAULT_METAL_RIG };
   private palmMuted = false;
   private samplerReady = false;
   private audioUnlocked = false;
   private outputLatency = 0.02;
   private palmMuteReleaseTimer: ReturnType<typeof setTimeout> | null = null;
+  private gateHoldTimer: ReturnType<typeof setTimeout> | null = null;
   private loadError: string | null = null;
   private userVolume = 1.0;
   private lastTriggerTime = 0;
@@ -284,6 +270,7 @@ export class GuitarEngine {
       presetId: this.currentPreset.id,
       tuningId: this.currentTuning.id,
       palmMuted: this.palmMuted,
+      rig: { ...this.rig },
     };
   }
 
@@ -323,19 +310,66 @@ export class GuitarEngine {
   }
 
   /**
-   * Builds the Tone.js signal chain and begins loading the 6 open-string guitar
-   * samples immediately so the sampler is ready with minimal delay.
+   * Live update for Gain, Tightness (Pre-HP), Mid Scoop, Presence, and Noise Gate.
    */
+  setRig(partial: Partial<MetalRigSettings>): void {
+    this.rig = {
+      gain: clamp(partial.gain ?? this.rig.gain, 0, 1),
+      tightnessHz: clamp(partial.tightnessHz ?? this.rig.tightnessHz, 60, 260),
+      midScoopDb: clamp(partial.midScoopDb ?? this.rig.midScoopDb, -12, 6),
+      presenceDb: clamp(partial.presenceDb ?? this.rig.presenceDb, -6, 10),
+      gateThreshold: clamp(partial.gateThreshold ?? this.rig.gateThreshold, 0, 1),
+      gateHoldMs: clamp(partial.gateHoldMs ?? this.rig.gateHoldMs, 20, 250),
+    };
+    if (this.initialized) {
+      this.applyRigParameters(0.04);
+    }
+    this.emit();
+  }
+
+  private applyRigParameters(rampSec: number): void {
+    const p = this.currentPreset;
+    const pmOffset = this.palmMuted ? 1.2 : 0;
+    const driveAmount = clamp(this.rig.gain * (this.palmMuted ? 1.08 : 1.0), 0, 1);
+    const effectivePreGain = Math.max(0.2, p.preGain * (0.45 + this.rig.gain * 0.85) + pmOffset);
+
+    this.preHp?.frequency.rampTo(this.rig.tightnessHz, rampSec);
+    this.preGain?.gain.rampTo(effectivePreGain, rampSec);
+    this.applyDriveCurves(driveAmount);
+    this.eq?.mid.rampTo(this.rig.midScoopDb, rampSec);
+    this.eq?.high.rampTo(this.rig.presenceDb, rampSec);
+  }
+
+  private openNoiseGate(velocity: number): void {
+    if (!this.gateGain) return;
+    if (this.gateHoldTimer) {
+      clearTimeout(this.gateHoldTimer);
+      this.gateHoldTimer = null;
+    }
+    const minPassFloor = clamp(1 - this.rig.gateThreshold * 0.92, 0.04, 1);
+    const openLevel = clamp(Math.max(minPassFloor, 0.35 + velocity * 0.65), 0.05, 1);
+    this.gateGain.gain.cancelScheduledValues(Tone.now());
+    this.gateGain.gain.rampTo(openLevel, 0.006);
+
+    if (this.rig.gateThreshold > 0.02) {
+      this.gateHoldTimer = setTimeout(() => {
+        this.gateHoldTimer = null;
+        if (this.disposed || !this.gateGain) return;
+        const floorGain = clamp(1 - this.rig.gateThreshold, 0.0, 1.0);
+        this.gateGain.gain.rampTo(floorGain, 0.025);
+      }, this.rig.gateHoldMs);
+    }
+  }
+
   init(): void {
     if (this.initialized || this.disposed) return;
     this.initialized = true;
 
     const p = this.currentPreset;
 
-    // 1. Pre-distortion tightening (Tube Screamer style HP + 900 Hz mid push)
     this.preHp = new Tone.Filter({
       type: "highpass",
-      frequency: 110,
+      frequency: this.rig.tightnessHz,
       rolloff: -12,
       Q: 0.7,
     });
@@ -347,7 +381,6 @@ export class GuitarEngine {
     });
     this.preGain = new Tone.Gain(p.preGain);
 
-    // 1b. Velocity-scaled pick-attack transient generator (adds realistic plectrum bite)
     this.pickNoise = new Tone.Noise("pink");
     this.pickFilter = new Tone.Filter({
       type: "bandpass",
@@ -359,9 +392,8 @@ export class GuitarEngine {
     this.pickFilter.connect(this.pickEnv);
     this.pickNoise.start();
 
-    // 2. Cascaded Dual-Stage Asymmetric Tube Saturation (2x oversample for low CPU)
     this.tubeStage1 = new Tone.WaveShaper(
-      buildAsymmetricTubeCurve(2.2 + p.distortion * 3.8, 0.18),
+      buildAsymmetricTubeCurve(2.2 + this.rig.gain * 3.8, 0.18),
       2048,
     );
     this.tubeStage1.oversample = "2x";
@@ -374,18 +406,17 @@ export class GuitarEngine {
     });
 
     this.tubeStage2 = new Tone.WaveShaper(
-      buildAsymmetricTubeCurve(1.8 + p.distortion * 3.2, -0.10),
+      buildAsymmetricTubeCurve(1.8 + this.rig.gain * 3.2, -0.10),
       2048,
     );
     this.tubeStage2.oversample = "2x";
 
     this.driveFade = new Tone.CrossFade(p.distortionWet);
 
-    // 3. Post-amp EQ3 + Palm-Mute Cabinet Chug Resonance (125 Hz)
     this.eq = new Tone.EQ3({
       low: p.low,
-      mid: p.mid,
-      high: p.high,
+      mid: this.rig.midScoopDb,
+      high: this.rig.presenceDb,
       lowFrequency: 220,
       highFrequency: 2800,
     });
@@ -396,7 +427,6 @@ export class GuitarEngine {
       gain: this.palmMuted ? 3.8 : 0,
     });
 
-    // 4. 4x12 Speaker Cabinet Simulation (HP 85 Hz -> IR -> LP 4.5 kHz)
     this.cabHp = new Tone.Filter({
       type: "highpass",
       frequency: 85,
@@ -415,7 +445,6 @@ export class GuitarEngine {
       Q: 0.7,
     });
 
-    // 5. Tight Dynamics Compressor (-16 dB, 5:1, 2 ms attack, 80 ms release)
     this.compressor = new Tone.Compressor({
       threshold: -16,
       ratio: 5,
@@ -424,7 +453,6 @@ export class GuitarEngine {
       knee: 4,
     });
 
-    // 6. Subtle Room Reverb + Dual-Mic Stereo Depth
     this.reverb = new Tone.Reverb({
       decay: 1.1,
       preDelay: 0.008,
@@ -433,12 +461,10 @@ export class GuitarEngine {
     this.stereoSplit = new Tone.Split();
     this.stereoRightDelay = new Tone.Delay(0.0065, 0.02);
     this.stereoMerge = new Tone.Merge();
-
-    // 7. Master gain + Brickwall Limiter
+    this.gateGain = new Tone.Gain(1.0);
     this.masterGain = new Tone.Gain(this.nominalGain());
     this.limiter = new Tone.Limiter(-1);
 
-    // Wire pick transient + high-gain amp branch -> CrossFade.b
     this.pickEnv.connect(this.preMidBoost);
     this.pickEnv.connect(this.driveFade.a);
     this.preHp.connect(this.preMidBoost);
@@ -448,7 +474,6 @@ export class GuitarEngine {
     this.interStageLp.connect(this.tubeStage2);
     this.tubeStage2.connect(this.driveFade.b);
 
-    // Wire post-amp tone stack -> cabinet -> dynamics -> stereo depth -> output
     this.driveFade.connect(this.eq);
     this.eq.connect(this.palmThumpFilter);
     this.palmThumpFilter.connect(this.cabHp);
@@ -460,18 +485,16 @@ export class GuitarEngine {
     this.stereoSplit.connect(this.stereoMerge, 0, 0);
     this.stereoSplit.connect(this.stereoRightDelay, 1);
     this.stereoRightDelay.connect(this.stereoMerge, 0, 1);
-    this.stereoMerge.connect(this.masterGain);
+    this.stereoMerge.connect(this.gateGain);
+    this.gateGain.connect(this.masterGain);
     this.masterGain.connect(this.limiter);
     this.limiter.toDestination();
 
-    // Measure browser audio output latency for pre-compensation
     const rawCtx = Tone.getContext().rawContext as AudioContext & { outputLatency?: number };
     this.outputLatency = rawCtx.outputLatency ?? 0.02;
 
-    // 8. Polyphonic Sampler
     this.mountSampler(LOCAL_SAMPLE_BASE_URL);
 
-    // Track browser AudioContext unlock state
     this.audioUnlocked = rawCtx.state === "running";
     this.stateChangeHandler = () => {
       const running = rawCtx.state === "running";
@@ -516,7 +539,6 @@ export class GuitarEngine {
       },
     });
 
-    // Feed both Clean bypass (CrossFade.a) and High-Gain Amp (preHp -> CrossFade.b)
     sampler.connect(this.driveFade.a);
     sampler.connect(this.preHp);
     this.sampler = sampler;
@@ -535,9 +557,6 @@ export class GuitarEngine {
     }
   }
 
-  /**
-   * Unlocks the Web Audio context inside a user gesture handler.
-   */
   async unlock(): Promise<boolean> {
     this.init();
     try {
@@ -550,31 +569,27 @@ export class GuitarEngine {
     return this.audioUnlocked;
   }
 
-  /**
-   * Switches between Clean, Crunch, and Metal presets in real time using a
-   * glitch-free 50 ms rampTo crossfade on all continuous Tone.js parameters.
-   */
   setPreset(presetId: PresetId): void {
     const preset = GUITAR_PRESETS[presetId];
     if (!preset) return;
     this.currentPreset = preset;
+    this.rig = {
+      ...this.rig,
+      gain: preset.distortion,
+      midScoopDb: preset.mid,
+      presenceDb: preset.high,
+    };
 
     if (this.initialized) {
       const ramp = 0.05;
-      const targetDrive = this.palmMuted ? Math.min(1.0, preset.distortion + 0.08) : preset.distortion;
       const targetWet = this.palmMuted ? Math.max(preset.distortionWet, 0.85) : preset.distortionWet;
-      const targetPreGain = this.palmMuted ? preset.preGain + 1.2 : preset.preGain;
 
-      this.applyDriveCurves(targetDrive);
       this.driveFade?.fade.rampTo(targetWet, ramp);
-      this.preGain?.gain.rampTo(targetPreGain, ramp);
       this.preMidBoost?.gain.rampTo(preset.preMidDb, ramp);
-
       this.eq?.low.rampTo(preset.low, ramp);
-      this.eq?.mid.rampTo(preset.mid, ramp);
-      this.eq?.high.rampTo(preset.high, ramp);
       this.reverb?.wet.rampTo(preset.reverbWet, ramp);
       this.masterGain?.gain.rampTo(this.nominalGain(), ramp);
+      this.applyRigParameters(ramp);
 
       if (this.sampler) {
         this.sampler.attack = this.palmMuted ? 0.001 : preset.attack;
@@ -585,10 +600,6 @@ export class GuitarEngine {
     this.emit();
   }
 
-  /**
-   * Switches guitar tuning. Immediately releases all ringing notes first, then
-   * updates `baseNotes` used by `pluckString()`.
-   */
   setTuning(tuningId: TuningId): void {
     const next = getTuning(tuningId);
     if (next.id === this.currentTuning.id) return;
@@ -617,15 +628,6 @@ export class GuitarEngine {
     return rawCtx.currentTime + (crossingTimeMs - performance.now()) / 1000 + this.outputLatency;
   }
 
-  /**
-   * Core play interface called by the gesture layer.
-   *
-   * @param stringIndex  0 (low E) -> 5 (high e)
-   * @param fretNumber   0 (open) -> 24
-   * @param velocity     0.0 -> 1.0 (from strum speed)
-   * @param direction    "down" | "up"
-   * @param audioTime    Optional pre-computed AudioContext target time (seconds)
-   */
   pluckString(
     stringIndex: number,
     fretNumber: number,
@@ -645,7 +647,8 @@ export class GuitarEngine {
     const note = Tone.Frequency(baseNote).transpose(fretNumber).toNote();
     const v = clamp(velocity, 0, 1);
 
-    // Logarithmic velocity -> linear gain [0.35, 1.0] (up-strums slightly brighter/snappier)
+    this.openNoiseGate(v);
+
     const volumeDb = (1 - v) * Tone.gainToDb(0.35);
     const voiceGain = clamp(Tone.dbToGain(volumeDb) * (direction === "up" ? 1.04 : 1.0), 0.35, 1.0);
 
@@ -658,7 +661,6 @@ export class GuitarEngine {
     this.lastTriggerTime = now;
     const duration = this.palmMuted ? 0.09 : this.currentPreset.release;
 
-    // Schedule crisp 11 ms plectrum pick-attack transient scaled by velocity & string gauge
     if (this.pickEnv && this.pickFilter) {
       const stringFactor = 0.72 + (stringIndex / 5) * 0.45;
       const centerHz = (direction === "up" ? 2850 : 2150) * stringFactor;
@@ -683,7 +685,6 @@ export class GuitarEngine {
     this.pluckListeners.forEach((fn) => fn(event));
   }
 
-  /** Convenience helper to audition a full chord strum across all unmuted strings. */
   strumChord(
     frets: readonly number[],
     velocity = 0.78,
@@ -700,11 +701,6 @@ export class GuitarEngine {
     });
   }
 
-  /**
-   * Step 7 – Palm mute (flat-palm gesture over strings).
-   * Engages tight 1 ms attack, 90 ms choked release, 125 Hz cabinet thump, and extra pre-gain chunk.
-   * Holds release for 50 ms on deactivation so ringing notes finish cleanly.
-   */
   setPalmMute(active: boolean): void {
     if (active === this.palmMuted) return;
     this.palmMuted = active;
@@ -721,9 +717,8 @@ export class GuitarEngine {
           this.sampler.attack = 0.001;
           this.sampler.set({ release: 0.09 });
         }
-        this.applyDriveCurves(Math.min(1.0, p.distortion + 0.08));
-        this.preGain?.gain.rampTo(p.preGain + 1.2, 0.02);
         this.palmThumpFilter?.gain.rampTo(3.8, 0.02);
+        this.applyRigParameters(0.02);
         if (p.distortionWet < 0.85) {
           this.driveFade?.fade.rampTo(0.85, 0.02);
         }
@@ -737,25 +732,17 @@ export class GuitarEngine {
             this.sampler.set({ release: this.currentPreset.release });
           }
         }, 50);
-        this.applyDriveCurves(p.distortion);
-        this.preGain?.gain.rampTo(p.preGain, 0.03);
         this.palmThumpFilter?.gain.rampTo(0, 0.03);
         this.driveFade?.fade.rampTo(p.distortionWet, 0.03);
         this.eq?.low.rampTo(p.low, 0.03);
-        this.eq?.mid.rampTo(p.mid, 0.03);
-        this.eq?.high.rampTo(p.high, 0.03);
         this.reverb?.wet.rampTo(p.reverbWet, 0.03);
+        this.applyRigParameters(0.03);
       }
     }
 
     this.emit();
   }
 
-  /**
-   * Step 8 – Immediate mute (closed-fist gesture over strings).
-   * Stops all active sampler notes and ramps master gain to 0 over 20 ms,
-   * then cleanly back to nominal gain over 5 ms so ringing notes die instantly.
-   */
   immediateMute(): void {
     if (!this.initialized || !this.sampler || !this.masterGain) return;
     const now = Tone.now();
@@ -784,7 +771,6 @@ export class GuitarEngine {
     });
   }
 
-  /** Stops all ringing strings when camera stops (backwards-compatible hook). */
   stopAll(): void {
     this.setPalmMute(false);
     this.immediateMute();
@@ -796,6 +782,10 @@ export class GuitarEngine {
     if (this.palmMuteReleaseTimer) {
       clearTimeout(this.palmMuteReleaseTimer);
       this.palmMuteReleaseTimer = null;
+    }
+    if (this.gateHoldTimer) {
+      clearTimeout(this.gateHoldTimer);
+      this.gateHoldTimer = null;
     }
     if (this.stateChangeHandler) {
       try {
@@ -826,6 +816,7 @@ export class GuitarEngine {
     this.stereoSplit?.dispose();
     this.stereoRightDelay?.dispose();
     this.stereoMerge?.dispose();
+    this.gateGain?.dispose();
     this.masterGain?.dispose();
     this.limiter?.dispose();
     this.listeners.clear();
@@ -834,7 +825,6 @@ export class GuitarEngine {
   }
 }
 
-/** Shared engine instance and direct core `pluckString()` helper for convenience. */
 export const guitarEngine = new GuitarEngine();
 
 export function pluckString(
